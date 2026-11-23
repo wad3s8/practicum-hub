@@ -37,7 +37,7 @@ def main():
             )
         )
         db.commit()
-    print("Administrator created. Sign in at /docs using your email as username.")
+    print("Administrator created. Sign in via POST /api/v1/auth/login with email and password.")
 
 
 if __name__ == "__main__":

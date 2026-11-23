@@ -43,7 +43,7 @@ def admin(client):
         )
         db.commit()
     response = client.post(
-        "/api/v1/auth/login", data={"username": "admin@example.com", "password": PASSWORD}
+        "/api/v1/auth/login", json={"email": "admin@example.com", "password": PASSWORD}
     )
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
@@ -63,7 +63,7 @@ def curator(client, admin):
     assert response.status_code == 201, response.text
     account = response.json()
     token = client.post(
-        "/api/v1/auth/login", data={"username": "curator@example.com", "password": PASSWORD}
+        "/api/v1/auth/login", json={"email": "curator@example.com", "password": PASSWORD}
     )
     return account, {"Authorization": f"Bearer {token.json()['access_token']}"}
 

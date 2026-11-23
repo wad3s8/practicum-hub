@@ -3,7 +3,7 @@ from typing import Annotated
 
 import jwt
 from fastapi import Depends, HTTPException
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import InvalidTokenError
 from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
@@ -15,7 +15,7 @@ from app.models import Account
 Db = Annotated[Session, Depends(get_db)]
 password_hasher = PasswordHash.recommended()
 DUMMY_HASH = password_hasher.hash("dummy-password-for-timing-only")
-oauth2 = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+bearer = HTTPBearer(auto_error=False)
 
 
 def create_token(account_id: int) -> str:
@@ -38,10 +38,14 @@ def unauthorized() -> HTTPException:
     )
 
 
-def current_account(db: Db, token: Annotated[str, Depends(oauth2)]) -> Account:
+def current_account(
+    db: Db, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> Account:
+    if credentials is None:
+        raise unauthorized()
     try:
         payload = jwt.decode(
-            token,
+            credentials.credentials,
             get_settings().jwt_secret.get_secret_value(),
             algorithms=["HS256"],
             options={"require": ["sub", "exp", "iat"]},

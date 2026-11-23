@@ -51,6 +51,11 @@ class AccountAccessUpdate(Schema):
         return self
 
 
+class LoginRequest(Schema):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+
 class Token(Schema):
     access_token: str
     token_type: str = "bearer"
@@ -198,3 +203,58 @@ class CuratorUpdate(Schema):
 class CuratorRead(CuratorCreate):
     id: int
     project_team_id: int
+
+
+class Page[T](Schema):
+    total: int
+    items: list[T]
+
+
+class SearchRead(Schema):
+    projects: Page[ProjectRead]
+    teams: Page[TeamRead]
+    students: Page[StudentRead]
+
+
+class CalendarMeetingRead(MeetingRead):
+    team_name: str
+
+
+class MeetingPage(Page[CalendarMeetingRead]):
+    pass
+
+
+class StudentHistoryRead(Schema):
+    membership_id: int
+    team_id: int
+    team_name: str
+    role: str
+    project_team_id: int | None
+    project_id: int | None
+    project_title: str | None
+    period_name: str | None
+    starts_on: date
+    ends_on: date | None
+    is_current: bool
+
+
+class StudentHistoryPage(Page[StudentHistoryRead]):
+    pass
+
+
+class UniversityStatisticsRead(Schema):
+    university_id: int
+    university_name: str
+    students_total: int
+
+
+class StatisticsRead(Schema):
+    projects_total: int
+    projects_by_status: dict[ProjectStatus, int]
+    project_teams_total: int
+    project_teams_by_status: dict[AssignmentStatus, int]
+    teams_total: int
+    students_total: int
+    universities_total: int
+    meetings_upcoming: int
+    students_by_university: list[UniversityStatisticsRead]

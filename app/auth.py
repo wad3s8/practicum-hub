@@ -1,7 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.security import OAuth2PasswordRequestForm
+from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
 
 from app import schemas as s
@@ -21,13 +20,11 @@ router = APIRouter(tags=["Authentication"])
 
 
 @router.post("/auth/login", response_model=s.Token)
-def login(db: Db, form: Annotated[OAuth2PasswordRequestForm, Depends()]):
-    if len(form.password) > 128:
-        raise unauthorized()
+def login(db: Db, payload: s.LoginRequest):
     account = db.scalar(
-        select(Account).where(func.lower(Account.email) == form.username.strip().lower())
+        select(Account).where(func.lower(Account.email) == str(payload.email).lower())
     )
-    valid = password_hasher.verify(form.password, account.password_hash if account else DUMMY_HASH)
+    valid = password_hasher.verify(payload.password, account.password_hash if account else DUMMY_HASH)
     if not valid or account is None or not account.is_active:
         raise unauthorized()
     return s.Token(access_token=create_token(account.id))

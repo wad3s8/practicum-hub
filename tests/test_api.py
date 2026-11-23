@@ -12,6 +12,28 @@ from tests.conftest import PASSWORD
 PREFIX = "/api/v1"
 
 
+def test_json_login_contract_and_bearer_security(client, admin):
+    response = client.post(f"{PREFIX}/auth/login", json={
+        "email": " ADMIN@EXAMPLE.COM ", "password": PASSWORD,
+    })
+    assert response.status_code == 200, response.text
+    token = response.json()["access_token"]
+    assert client.get(f"{PREFIX}/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    for payload in [{"email": "admin@example.com"}, {"email": "bad", "password": PASSWORD},
+                    {"email": "admin@example.com", "password": ""},
+                    {"email": "admin@example.com", "password": PASSWORD, "scope": "admin"}]:
+        assert client.post(f"{PREFIX}/auth/login", json=payload).status_code == 422
+    assert client.post(f"{PREFIX}/auth/login", data={
+        "username": "admin@example.com", "password": PASSWORD,
+    }).status_code == 422
+    assert client.get(f"{PREFIX}/auth/me", headers={"Authorization": "Basic invalid"}).status_code == 401
+    spec = client.get("/openapi.json").json()
+    content = spec["paths"][f"{PREFIX}/auth/login"]["post"]["requestBody"]["content"]
+    assert list(content) == ["application/json"]
+    assert set(spec["components"]["schemas"]["LoginRequest"]["properties"]) == {"email", "password"}
+    assert spec["components"]["securitySchemes"] == {"HTTPBearer": {"type": "http", "scheme": "bearer"}}
+
+
 @pytest.mark.parametrize(
     "path", ["projects", "students", "teams", "project-teams", "universities", "accounts"]
 )
@@ -46,7 +68,7 @@ def test_login_me_invalid_and_expired_tokens(client, admin):
     for username in ["admin@example.com", "missing@example.com"]:
         assert (
             client.post(
-                f"{PREFIX}/auth/login", data={"username": username, "password": "wrong"}
+                f"{PREFIX}/auth/login", json={"email": username, "password": "wrong"}
             ).status_code
             == 401
         )
@@ -87,7 +109,7 @@ def test_deactivation_immediately_blocks_existing_token(client, admin, curator):
     assert client.get(f"{PREFIX}/projects", headers=headers).status_code == 401
     assert (
         client.post(
-            f"{PREFIX}/auth/login", data={"username": account["email"], "password": PASSWORD}
+            f"{PREFIX}/auth/login", json={"email": account["email"], "password": PASSWORD}
         ).status_code
         == 401
     )
@@ -319,7 +341,7 @@ def test_bootstrap_creates_first_admin_only(client, monkeypatch):
 
     run_bootstrap()
     response = client.post(
-        f"{PREFIX}/auth/login", data={"username": "first@example.com", "password": PASSWORD}
+        f"{PREFIX}/auth/login", json={"email": "first@example.com", "password": PASSWORD}
     )
     assert response.status_code == 200
     with pytest.raises(SystemExit, match="administrator already exists"):

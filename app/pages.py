@@ -1,0 +1,142 @@
+"""Read models for search, the calendar, statistics and student history."""
+
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import AwareDatetime
+from sqlalchemy import and_, func, or_, select
+
+from app import models as m
+from app import schemas as s
+from app.resources import Limit, Offset
+from app.security import Db, current_account
+from app.services import get_or_404
+
+router = APIRouter(dependencies=[Depends(current_account)])
+QueryText = Annotated[str, Query(min_length=1, max_length=200)]
+FilterId = Annotated[int, Query(gt=0, le=9223372036854775807)]
+
+
+def page(db, query, offset, limit):
+    total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+    return {"total": total, "items": db.scalars(query.offset(offset).limit(limit)).all()}
+
+
+@router.get("/search", response_model=s.SearchRead, tags=["Search"])
+def search(db: Db, q: QueryText, offset: Offset = 0, limit: Limit = 50):
+    term = q.strip()
+    if not term:
+        raise HTTPException(422, "Search query must not be blank")
+    return {
+        "projects": page(db, select(m.Project).where(
+            m.Project.title.icontains(term, autoescape=True)
+            | m.Project.description.icontains(term, autoescape=True)
+        ).order_by(m.Project.id), offset, limit),
+        "teams": page(db, select(m.Team).where(
+            m.Team.name.icontains(term, autoescape=True)
+        ).order_by(m.Team.id), offset, limit),
+        "students": page(db, select(m.Student).where(
+            m.Student.full_name.icontains(term, autoescape=True)
+            | m.Student.study_group.icontains(term, autoescape=True)
+        ).order_by(m.Student.id), offset, limit),
+    }
+
+
+@router.get("/meetings", response_model=s.MeetingPage, tags=["Meetings"])
+def calendar(
+    db: Db,
+    team_id: FilterId | None = None,
+    starts_from: AwareDatetime | None = None,
+    starts_before: AwareDatetime | None = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    offset: Offset = 0,
+    limit: Limit = 50,
+):
+    if starts_from is not None and starts_before is not None and starts_before <= starts_from:
+        raise HTTPException(422, "starts_before must be after starts_from")
+    query = select(m.Meeting, m.Team.name.label("team_name")).join(m.Team)
+    if team_id is not None:
+        get_or_404(db, m.Team, team_id)
+        query = query.where(m.Meeting.team_id == team_id)
+    if starts_from is not None:
+        query = query.where(m.Meeting.starts_at >= starts_from)
+    if starts_before is not None:
+        query = query.where(m.Meeting.starts_at < starts_before)
+    if q:
+        query = query.where(m.Meeting.title.icontains(q, autoescape=True))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.order_by(m.Meeting.starts_at, m.Meeting.id).offset(offset).limit(limit))
+    return {"total": total, "items": [
+        {**s.MeetingRead.model_validate(meeting).model_dump(), "team_name": name}
+        for meeting, name in rows
+    ]}
+
+
+@router.get("/students/{student_id}/history", response_model=s.StudentHistoryPage, tags=["Students"])
+def student_history(
+    student_id: int, db: Db, as_of: date | None = None, offset: Offset = 0, limit: Limit = 50,
+):
+    get_or_404(db, m.Student, student_id)
+    # Explicit dates make historical/current badges reproducible for the client.
+    today = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    overlap = and_(
+        m.ProjectTeam.team_id == m.TeamMember.team_id,
+        or_(m.TeamMember.left_on.is_(None), m.ProjectTeam.starts_on <= m.TeamMember.left_on),
+        or_(m.ProjectTeam.ends_on.is_(None), m.TeamMember.joined_on <= m.ProjectTeam.ends_on),
+    )
+    query = (select(m.TeamMember, m.Team.name, m.ProjectTeam, m.Project.title)
+             .join(m.Team, m.Team.id == m.TeamMember.team_id)
+             .outerjoin(m.ProjectTeam, overlap)
+             .outerjoin(m.Project, m.Project.id == m.ProjectTeam.project_id)
+             .where(m.TeamMember.student_id == student_id))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.order_by(
+        m.TeamMember.joined_on.desc(), m.TeamMember.id.desc(),
+        m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc(),
+    ).offset(offset).limit(limit))
+    items = []
+    for member, team_name, assignment, project_title in rows:
+        starts_on = max(member.joined_on, assignment.starts_on) if assignment else member.joined_on
+        ends = [d for d in (member.left_on, assignment.ends_on if assignment else None) if d is not None]
+        ends_on = min(ends) if ends else None
+        items.append({
+            "membership_id": member.id, "team_id": member.team_id, "team_name": team_name,
+            "role": member.role, "project_team_id": assignment.id if assignment else None,
+            "project_id": assignment.project_id if assignment else None,
+            "project_title": project_title, "period_name": assignment.period_name if assignment else None,
+            "starts_on": starts_on, "ends_on": ends_on,
+            "is_current": starts_on <= today and (ends_on is None or today <= ends_on)
+            and (assignment is None or assignment.status == "active"),
+        })
+    return {"total": total, "items": items}
+
+
+@router.get("/statistics", response_model=s.StatisticsRead, tags=["Statistics"])
+def statistics(db: Db):
+    def count(model):
+        return db.scalar(select(func.count()).select_from(model))
+
+    projects = {status: 0 for status in ("active", "completed", "continuing")}
+    projects.update(dict(db.execute(select(m.Project.status, func.count()).group_by(m.Project.status)).all()))
+    assignments = {status: 0 for status in ("active", "completed", "paused")}
+    assignments.update(dict(db.execute(
+        select(m.ProjectTeam.status, func.count()).group_by(m.ProjectTeam.status)
+    ).all()))
+    universities = db.execute(
+        select(m.University.id, m.University.name, func.count(m.Student.id))
+        .outerjoin(m.Student).group_by(m.University.id, m.University.name).order_by(m.University.id)
+    )
+    return {
+        "projects_total": sum(projects.values()), "projects_by_status": projects,
+        "project_teams_total": sum(assignments.values()), "project_teams_by_status": assignments,
+        "teams_total": count(m.Team), "students_total": count(m.Student),
+        "universities_total": count(m.University),
+        "meetings_upcoming": db.scalar(select(func.count()).select_from(m.Meeting).where(
+            m.Meeting.starts_at >= func.now()
+        )),
+        "students_by_university": [
+            {"university_id": uid, "university_name": name, "students_total": total}
+            for uid, name, total in universities
+        ],
+    }
