@@ -9,13 +9,128 @@ from sqlalchemy import and_, func, or_, select
 
 from app import models as m
 from app import schemas as s
-from app.resources import Limit, Offset
+from app.resources import Limit, Offset, team_meetings_query
 from app.security import Db, current_account
 from app.services import get_or_404
 
 router = APIRouter(dependencies=[Depends(current_account)])
 QueryText = Annotated[str, Query(min_length=1, max_length=200)]
 FilterId = Annotated[int, Query(gt=0, le=9223372036854775807)]
+
+
+def on_date(start, end, day):
+    return and_(start <= day, or_(end.is_(None), end >= day))
+
+
+def assignment_summary(assignment, title):
+    return {**s.ProjectTeamRead.model_validate(assignment).model_dump(), "project_title": title}
+
+
+@router.get("/students/{student_id}/overview", response_model=s.StudentOverviewRead, tags=["Students"])
+def student_overview(
+    student_id: int, db: Db, as_of: date | None = None, offset: Offset = 0, limit: Limit = 50,
+):
+    student = get_or_404(db, m.Student, student_id)
+    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    query = select(m.TeamMember, m.Team.name).join(m.Team).where(
+        m.TeamMember.student_id == student_id,
+        on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day),
+    )
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.order_by(m.TeamMember.id).offset(offset).limit(limit)).all()
+    team_ids = [member.team_id for member, _ in rows]
+    projects = {}
+    if team_ids:
+        assignments = db.execute(select(m.ProjectTeam, m.Project.title).join(m.Project).where(
+            m.ProjectTeam.team_id.in_(team_ids), m.ProjectTeam.status == "active",
+            on_date(m.ProjectTeam.starts_on, m.ProjectTeam.ends_on, day),
+        ).order_by(m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc()))
+        for assignment, title in assignments:
+            projects.setdefault(assignment.team_id, []).append(assignment_summary(assignment, title))
+    return {
+        "student": student, "university": get_or_404(db, m.University, student.university_id),
+        "as_of": day, "memberships": {"total": total, "items": [
+            {**s.MemberRead.model_validate(member).model_dump(), "team_name": name,
+             "projects": projects.get(member.team_id, [])}
+            for member, name in rows
+        ]},
+    }
+
+
+@router.get("/teams/{team_id}/overview", response_model=s.TeamOverviewRead, tags=["Teams"])
+def team_overview(
+    team_id: int, db: Db, as_of: date | None = None,
+    project_team_id: FilterId | None = None,
+    members_offset: Offset = 0, projects_offset: Offset = 0, limit: Limit = 50,
+):
+    team = get_or_404(db, m.Team, team_id)
+    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    member_filter = on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day)
+    if project_team_id is not None:
+        selected = get_or_404(db, m.ProjectTeam, project_team_id)
+        if selected.team_id != team_id:
+            raise HTTPException(404, "Project assignment not found in this team")
+        member_filter = and_(
+            or_(m.TeamMember.left_on.is_(None), m.TeamMember.left_on >= selected.starts_on),
+            m.TeamMember.joined_on <= selected.ends_on if selected.ends_on else True,
+        )
+    roster = (select(m.TeamMember, m.Student, m.University).select_from(m.TeamMember)
+              .join(m.Student, m.Student.id == m.TeamMember.student_id)
+              .join(m.University, m.University.id == m.Student.university_id)
+              .where(m.TeamMember.team_id == team_id, member_filter))
+    members_total = db.scalar(select(func.count()).select_from(roster.subquery()))
+    universities = db.scalars(select(m.University).where(m.University.id.in_(
+        roster.with_only_columns(m.University.id)
+    )).order_by(m.University.id)).all()
+    rows = db.execute(roster.order_by(m.TeamMember.id).offset(members_offset).limit(limit)).all()
+    student_ids = [student.id for _, student, _ in rows]
+    # Fetch other practicums for this page in one query, not one per student.
+    other = {}
+    if student_ids:
+        history = db.execute(
+            select(m.TeamMember, m.Team.name, m.ProjectTeam, m.Project.title)
+            .join(m.Team, m.Team.id == m.TeamMember.team_id)
+            .join(m.ProjectTeam, and_(
+                m.ProjectTeam.team_id == m.TeamMember.team_id,
+                or_(m.TeamMember.left_on.is_(None), m.ProjectTeam.starts_on <= m.TeamMember.left_on),
+                or_(m.ProjectTeam.ends_on.is_(None), m.TeamMember.joined_on <= m.ProjectTeam.ends_on),
+            ))
+            .join(m.Project, m.Project.id == m.ProjectTeam.project_id)
+            .where(m.TeamMember.student_id.in_(student_ids), m.TeamMember.team_id != team_id,
+                   m.TeamMember.joined_on <= day, m.ProjectTeam.starts_on <= day)
+            .order_by(m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc(), m.TeamMember.id)
+        )
+        for member, team_name, assignment, title in history:
+            ends = [d for d in (member.left_on, assignment.ends_on) if d is not None]
+            other.setdefault(member.student_id, []).append({
+                "team_id": member.team_id, "team_name": team_name, "project_team_id": assignment.id,
+                "project_title": title, "period_name": assignment.period_name,
+                "starts_on": max(member.joined_on, assignment.starts_on),
+                "ends_on": min(ends) if ends else None,
+            })
+    projects_query = select(m.ProjectTeam, m.Project.title).join(m.Project).where(
+        m.ProjectTeam.team_id == team_id
+    )
+    projects_total = db.scalar(select(func.count()).select_from(projects_query.subquery()))
+    project_rows = db.execute(projects_query.order_by(
+        m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc()
+    ).offset(projects_offset).limit(limit))
+    return {
+        "team": team, "as_of": day, "universities": universities,
+        "projects": {"total": projects_total, "items": [
+            assignment_summary(assignment, title) for assignment, title in project_rows
+        ]},
+        "members": {"total": members_total, "items": [
+            {**s.MemberRead.model_validate(member).model_dump(), "student": student,
+             "university": university,
+             "is_current": member.joined_on <= day and (member.left_on is None or day <= member.left_on),
+             "other_practicums": other.get(student.id, [])}
+            for member, student, university in rows
+        ]},
+        "next_meeting": db.scalar(team_meetings_query(team_id).where(
+            m.Meeting.starts_at >= func.now()
+        ).limit(1)),
+    }
 
 
 def page(db, query, offset, limit):

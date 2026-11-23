@@ -258,3 +258,78 @@ class StatisticsRead(Schema):
     universities_total: int
     meetings_upcoming: int
     students_by_university: list[UniversityStatisticsRead]
+
+
+class AssignmentSummary(ProjectTeamRead):
+    project_title: str
+
+
+class CurrentMembershipRead(MemberRead):
+    team_name: str
+    projects: list[AssignmentSummary]
+
+
+class StudentOverviewRead(Schema):
+    student: StudentRead
+    university: UniversityRead
+    as_of: date
+    memberships: Page[CurrentMembershipRead]
+
+
+class PracticumRead(Schema):
+    team_id: int
+    team_name: str
+    project_team_id: int
+    project_title: str
+    period_name: str
+    starts_on: date
+    ends_on: date | None
+
+
+class RosterMemberRead(MemberRead):
+    student: StudentRead
+    university: UniversityRead
+    is_current: bool
+    other_practicums: list[PracticumRead]
+
+
+class TeamOverviewRead(Schema):
+    team: TeamRead
+    as_of: date
+    universities: list[UniversityRead]
+    projects: Page[AssignmentSummary]
+    members: Page[RosterMemberRead]
+    next_meeting: MeetingRead | None
+
+
+class TeamListItem(TeamRead):
+    universities: list[UniversityRead]
+    members_count: int
+    active_projects: list[AssignmentSummary]
+    status: Literal["active", "inactive"]
+
+
+class TeamListRead(Page[TeamListItem]):
+    as_of: date
+
+
+class StudentListItem(StudentRead):
+    university: UniversityRead
+    current_memberships: list[CurrentMembershipRead]
+    periods: list[PracticumRead]
+
+
+class StudentListRead(Page[StudentListItem]):
+    as_of: date
+
+
+class ProjectAssignmentRead(ProjectTeamRead):
+    team_name: str
+    universities: list[UniversityRead]
+
+
+class ProjectOverviewRead(Schema):
+    project: ProjectRead
+    curators: list[AccountRead]
+    periods: list[str]
+    assignments: Page[ProjectAssignmentRead]
