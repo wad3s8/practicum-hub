@@ -30,6 +30,7 @@ class Account(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     system_role: Mapped[str] = mapped_column(String(20), default="curator")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    token_version: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
 
 
 class University(Base):
@@ -48,6 +49,9 @@ class Student(Base):
     )
     full_name: Mapped[str] = mapped_column(String(200), index=True)
     study_group: Mapped[str] = mapped_column(String(100))
+    first_name: Mapped[str | None] = mapped_column(String(200))
+    last_name: Mapped[str | None] = mapped_column(String(200))
+    middle_name: Mapped[str | None] = mapped_column(String(200))
 
 
 class Team(Base):
@@ -55,6 +59,7 @@ class Team(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    university_id: Mapped[int | None] = mapped_column(ForeignKey("university.id", ondelete="RESTRICT"), index=True)
 
 
 class TeamMember(Base):
@@ -119,6 +124,7 @@ class Meeting(Base):
     team_id: Mapped[int] = mapped_column(ForeignKey("team.id", ondelete="RESTRICT"))
     title: Mapped[str] = mapped_column(String(200))
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
     ktalk_room_key: Mapped[UUID] = mapped_column(server_default=text("gen_random_uuid()"), unique=True)
     ktalk_url: Mapped[str | None] = mapped_column(String(255))
 

@@ -18,7 +18,7 @@ DUMMY_HASH = password_hasher.hash("dummy-password-for-timing-only")
 bearer = HTTPBearer(auto_error=False)
 
 
-def create_token(account_id: int) -> str:
+def create_token(account_id: int, token_version: int = 0) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
     return jwt.encode(
@@ -26,6 +26,7 @@ def create_token(account_id: int) -> str:
             "sub": str(account_id),
             "iat": now,
             "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
+            "ver": token_version,
         },
         settings.jwt_secret.get_secret_value(),
         algorithm="HS256",
@@ -56,7 +57,7 @@ def current_account(
     except (InvalidTokenError, ValueError, TypeError) as exc:
         raise unauthorized() from exc
     account = db.get(Account, account_id)
-    if account is None or not account.is_active:
+    if account is None or not account.is_active or payload.get("ver", 0) != account.token_version:
         raise unauthorized()
     return account
 

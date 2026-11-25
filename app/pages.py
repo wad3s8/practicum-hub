@@ -10,12 +10,25 @@ from sqlalchemy import and_, func, or_, select
 from app import models as m
 from app import schemas as s
 from app.resources import Limit, Offset, team_meetings_query
-from app.security import Db, current_account
+from app.security import CurrentAccount, Db, current_account
 from app.services import get_or_404
 
 router = APIRouter(dependencies=[Depends(current_account)])
 QueryText = Annotated[str, Query(min_length=1, max_length=200)]
 FilterId = Annotated[int, Query(gt=0, le=9223372036854775807)]
+
+
+@router.get("/pages/home", response_model=s.HomeRead, tags=["Home"])
+def home(db: Db, account: CurrentAccount):
+    projects = page(db, select(m.Project).where(m.Project.curators.any(m.Account.id == account.id))
+                    .order_by(m.Project.id.desc()), 0, 5)
+    meetings = db.execute(select(m.Meeting, m.Team.name).join(m.Team)
+                          .where(m.Meeting.starts_at >= func.now())
+                          .order_by(m.Meeting.starts_at, m.Meeting.id).limit(5))
+    return {"statistics": statistics(db), "my_projects": projects, "upcoming_meetings": [
+        {**s.MeetingRead.model_validate(meeting).model_dump(), "team_name": name}
+        for meeting, name in meetings
+    ]}
 
 
 def on_date(start, end, day):
@@ -82,6 +95,9 @@ def team_overview(
     universities = db.scalars(select(m.University).where(m.University.id.in_(
         roster.with_only_columns(m.University.id)
     )).order_by(m.University.id)).all()
+    if team.university_id is not None and all(u.id != team.university_id for u in universities):
+        universities.append(get_or_404(db, m.University, team.university_id))
+        universities.sort(key=lambda u: u.id)
     rows = db.execute(roster.order_by(m.TeamMember.id).offset(members_offset).limit(limit)).all()
     student_ids = [student.id for _, student, _ in rows]
     # Fetch other practicums for this page in one query, not one per student.

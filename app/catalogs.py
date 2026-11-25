@@ -54,10 +54,10 @@ def team_list(
     if q:
         query = query.where(m.Team.name.icontains(q.strip(), autoescape=True))
     if university_id is not None:
-        query = query.where(m.Team.id.in_(select(m.TeamMember.team_id).join(m.Student).where(
+        query = query.where(or_(m.Team.university_id == university_id, m.Team.id.in_(select(m.TeamMember.team_id).join(m.Student).where(
             m.Student.university_id == university_id,
             on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day),
-        )))
+        ))))
     active = select(m.ProjectTeam.team_id).where(active_assignments(day))
     if status is not None:
         query = query.where(m.Team.id.in_(active) if status == "active" else m.Team.id.not_in(active))
@@ -78,6 +78,12 @@ def team_list(
     projects = current_projects(db, ids, day)
     members, universities = {}, {}
     if ids:
+        primary = {u.id: u for u in db.scalars(select(m.University).where(m.University.id.in_(
+            {team.university_id for team in result["items"] if team.university_id is not None},
+        )))}
+        for team in result["items"]:
+            if team.university_id is not None:
+                universities[team.id] = {team.university_id: primary[team.university_id]}
         rows = db.execute(select(m.TeamMember.team_id, m.Student.id, m.University)
                           .select_from(m.TeamMember).join(m.Student).join(m.University).where(
                               m.TeamMember.team_id.in_(ids),
@@ -87,10 +93,75 @@ def team_list(
             members.setdefault(team_id, set()).add(student_id)
             universities.setdefault(team_id, {})[university.id] = university
     return {"as_of": day, "total": result["total"], "items": [
-        {"id": team.id, "name": team.name, "members_count": len(members.get(team.id, set())),
-         "universities": list(universities.get(team.id, {}).values()),
+        {"id": team.id, "name": team.name, "university_id": team.university_id, "members_count": len(members.get(team.id, set())),
+         "universities": sorted(universities.get(team.id, {}).values(), key=lambda u: u.id),
          "active_projects": projects.get(team.id, []), "status": "active" if team.id in projects else "inactive"}
         for team in result["items"]
+    ]}
+
+
+@router.get("/pages/projects", response_model=s.ProjectListRead, tags=["Projects"])
+def project_list(
+    db: Db, account: CurrentAccount, as_of: date | None = None,
+    q: Search = None, curator_id: FilterId | None = None,
+    status: s.ProjectStatus | None = None, mine_only: bool = False,
+    offset: Offset = 0, limit: Limit = 50,
+):
+    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    query = select(m.Project)
+    if q:
+        query = query.where(m.Project.title.icontains(q, autoescape=True) | m.Project.description.icontains(q, autoescape=True))
+    if curator_id is not None:
+        query = query.where(m.Project.curators.any(m.Account.id == curator_id))
+    if mine_only:
+        query = query.where(m.Project.curators.any(m.Account.id == account.id))
+    if status is not None:
+        query = query.where(m.Project.status == status)
+    result = page(db, query.order_by(m.Project.title, m.Project.id), offset, limit)
+    ids = [project.id for project in result["items"]]
+    counts, teams = {}, {}
+    if ids:
+        counts = dict(db.execute(select(m.ProjectTeam.project_id, func.count(func.distinct(m.ProjectTeam.team_id)))
+                                 .where(m.ProjectTeam.project_id.in_(ids)).group_by(m.ProjectTeam.project_id)).all())
+        rows = db.execute(select(m.ProjectTeam.project_id, m.Team).join(m.Team).where(
+            m.ProjectTeam.project_id.in_(ids), active_assignments(day),
+        ).order_by(m.Team.name, m.Team.id))
+        for pid, team in rows:
+            teams.setdefault(pid, {})[team.id] = team
+    return {"as_of": day, "total": result["total"], "items": [
+        {**s.ProjectRead.model_validate(project).model_dump(), "curators": project.curators,
+         "current_teams": list(teams.get(project.id, {}).values()), "teams_total": counts.get(project.id, 0)}
+        for project in result["items"]
+    ]}
+
+
+@router.get("/lookups/periods", response_model=s.Page[str], tags=["Lookups"])
+def period_options(db: Db, q: Search = None, team_id: FilterId | None = None,
+                   project_id: FilterId | None = None, offset: Offset = 0, limit: Limit = 50):
+    query = select(m.ProjectTeam.period_name)
+    if team_id is not None:
+        query = query.where(m.ProjectTeam.team_id == team_id)
+    if project_id is not None:
+        query = query.where(m.ProjectTeam.project_id == project_id)
+    if q:
+        query = query.where(m.ProjectTeam.period_name.icontains(q, autoescape=True))
+    query = query.group_by(m.ProjectTeam.period_name).order_by(func.max(m.ProjectTeam.starts_on).desc(), m.ProjectTeam.period_name)
+    return page(db, query, offset, limit)
+
+
+@router.get("/students/duplicates/search", response_model=s.Page[s.DuplicateStudent], tags=["Students"])
+def duplicate_students(db: Db, full_name: Annotated[str, Query(min_length=1, max_length=200)],
+                       exclude_id: FilterId | None = None, offset: Offset = 0, limit: Limit = 50):
+    query = select(m.Student).where(func.lower(m.Student.full_name) == full_name.strip().lower())
+    if exclude_id is not None:
+        query = query.where(m.Student.id != exclude_id)
+    result = page(db, query.order_by(m.Student.id), offset, limit)
+    universities = {u.id: u for u in db.scalars(select(m.University).where(
+        m.University.id.in_({student.university_id for student in result["items"]}),
+    ))}
+    return {"total": result["total"], "items": [
+        {**s.StudentRead.model_validate(student).model_dump(), "university": universities[student.university_id]}
+        for student in result["items"]
     ]}
 
 

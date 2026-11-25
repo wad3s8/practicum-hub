@@ -2,12 +2,21 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app import models as m
 from app import schemas as s
 from app.ktalk import create_room
 from app.security import CurrentAccount, Db, current_account
-from app.services import delete_unreferenced, get_or_404, list_records, merged_values, save, update
+from app.services import (
+    commit,
+    delete_unreferenced,
+    get_or_404,
+    list_records,
+    merged_values,
+    save,
+    update,
+)
 
 router = APIRouter(dependencies=[Depends(current_account)])
 Offset = Annotated[int, Query(ge=0)]
@@ -22,8 +31,8 @@ def create_university(payload: s.UniversityCreate, db: Db):
 
 
 @router.get("/universities", response_model=list[s.UniversityRead], tags=["Universities"])
-def universities(db: Db, offset: Offset = 0, limit: Limit = 50):
-    return list_records(db, m.University, offset, limit)
+def universities(db: Db, q: Annotated[str | None, Query(max_length=200)] = None, offset: Offset = 0, limit: Limit = 50):
+    return list_records(db, m.University, offset, limit, *([m.University.name.icontains(q, autoescape=True)] if q else []))
 
 
 @router.patch(
@@ -71,8 +80,8 @@ def create_student(payload: s.StudentCreate, db: Db, allow_duplicate: bool = Fal
 def students(
     db: Db,
     q: Annotated[str | None, Query(max_length=200)] = None,
-    university_id: int | None = None,
-    team_id: int | None = None,
+    university_id: s.PositiveId | None = None,
+    team_id: s.PositiveId | None = None,
     offset: Offset = 0,
     limit: Limit = 50,
 ):
@@ -97,6 +106,16 @@ def student(student_id: int, db: Db):
 @router.patch("/students/{student_id}", response_model=s.StudentRead, tags=["Students"])
 def edit_student(student_id: int, payload: s.StudentUpdate, db: Db, allow_duplicate: bool = False):
     item = get_or_404(db, m.Student, student_id)
+    fields = payload.model_dump(exclude_unset=True)
+    name_fields = {"first_name", "last_name", "middle_name"}
+    if name_fields & fields.keys():
+        if "full_name" in fields:
+            raise HTTPException(422, "Update full_name or structured name fields, not both")
+        parts = {k: fields.get(k, getattr(item, k)) for k in name_fields}
+        fields["full_name"] = " ".join(parts[k] for k in ("last_name", "first_name", "middle_name") if parts[k])
+    elif "full_name" in fields:
+        fields.update(dict.fromkeys(name_fields))
+    payload = s.StudentUpdate(**fields)
     values = merged_values(item, payload, s.StudentCreate)
     get_or_404(db, m.University, values.university_id)
     check_student_duplicate(db, values, allow_duplicate, exclude_id=student_id)
@@ -118,8 +137,25 @@ def student_memberships(student_id: int, db: Db, offset: Offset = 0, limit: Limi
 
 
 @router.post("/teams", response_model=s.TeamRead, status_code=201, tags=["Teams"])
-def create_team(payload: s.TeamCreate, db: Db):
-    return save(db, m.Team(**payload.model_dump()))
+def create_team(payload: s.TeamFormCreate, db: Db):
+    if payload.university_id is not None:
+        get_or_404(db, m.University, payload.university_id)
+    if len({member.student_id for member in payload.members}) != len(payload.members):
+        raise HTTPException(422, "Each student may appear only once in initial members")
+    for member in payload.members:
+        get_or_404(db, m.Student, member.student_id)
+    item = m.Team(**payload.model_dump(exclude={"members"}))
+    db.add(item)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Conflicting team data") from exc
+    for member in payload.members:
+        db.add(m.TeamMember(team_id=item.id, **member.model_dump()))
+    commit(db)
+    db.refresh(item)
+    return item
 
 
 @router.get("/teams", response_model=list[s.TeamRead], tags=["Teams"])
@@ -138,9 +174,55 @@ def team(team_id: int, db: Db):
     return get_or_404(db, m.Team, team_id)
 
 
+@router.get("/teams/{team_id}/form", response_model=s.TeamFormRead, tags=["Teams"])
+def team_form(team_id: int, db: Db):
+    item = get_or_404(db, m.Team, team_id)
+    return {**s.TeamRead.model_validate(item).model_dump(), "members": db.scalars(
+        select(m.TeamMember).where(m.TeamMember.team_id == team_id, m.TeamMember.left_on.is_(None))
+        .order_by(m.TeamMember.id)
+    ).all()}
+
+
+@router.get("/lookups/team-roles", response_model=list[str], tags=["Lookups"])
+def team_roles():
+    return ["Тимлид", "Аналитик", "Дизайнер", "Backend-разработчик", "Frontend-разработчик", "Тестировщик", "member"]
+
+
 @router.patch("/teams/{team_id}", response_model=s.TeamRead, tags=["Teams"])
-def edit_team(team_id: int, payload: s.TeamCreate, db: Db):
-    return update(db, get_or_404(db, m.Team, team_id), payload, s.TeamCreate)
+def edit_team(team_id: int, payload: s.TeamFormUpdate, db: Db):
+    item = get_or_404(db, m.Team, team_id)
+    db.refresh(item, with_for_update=True)
+    fields = payload.model_dump(exclude_unset=True, exclude={"new_members", "member_updates"})
+    values = merged_values(item, s.TeamFormUpdate(**fields), s.TeamCreate)
+    if values.university_id is not None:
+        get_or_404(db, m.University, values.university_id)
+    if len({patch.id for patch in payload.member_updates}) != len(payload.member_updates):
+        raise HTTPException(422, "Duplicate membership IDs")
+    changes = []
+    for patch in payload.member_updates:
+        member = get_or_404(db, m.TeamMember, patch.id)
+        if member.team_id != team_id:
+            raise HTTPException(404, "Membership not found in this team")
+        validated = merged_values(member, s.MemberUpdate(**patch.model_dump(exclude={"id"}, exclude_unset=True)), s.MemberCreate)
+        changes.append((member, validated))
+    for member in payload.new_members:
+        get_or_404(db, m.Student, member.student_id)
+    for field, value in values.model_dump().items():
+        setattr(item, field, value)
+    for member, validated in changes:
+        for field, value in validated.model_dump().items():
+            setattr(member, field, value)
+    # Flush closed memberships before adding a returning student.
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Conflicting membership changes") from exc
+    for member in payload.new_members:
+        db.add(m.TeamMember(team_id=team_id, **member.model_dump()))
+    commit(db)
+    db.refresh(item)
+    return item
 
 
 @router.delete("/teams/{team_id}", status_code=204, tags=["Teams"])
@@ -303,10 +385,10 @@ def create_assignment(payload: s.ProjectTeamCreate, db: Db):
 @router.get("/project-teams", response_model=list[s.ProjectTeamRead], tags=["Project teams"])
 def assignments(
     db: Db,
-    project_id: int | None = None,
-    team_id: int | None = None,
-    curator_id: int | None = None,
-    period_name: str | None = None,
+    project_id: s.PositiveId | None = None,
+    team_id: s.PositiveId | None = None,
+    curator_id: s.PositiveId | None = None,
+    period_name: Annotated[str | None, Query(max_length=100)] = None,
     status: s.AssignmentStatus | None = None,
     offset: Offset = 0,
     limit: Limit = 50,

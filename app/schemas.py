@@ -17,7 +17,7 @@ LongText = Annotated[str, StringConstraints(max_length=20000)]
 Role = Literal["admin", "curator"]
 ProjectStatus = Literal["active", "completed", "continuing"]
 AssignmentStatus = Literal["active", "completed", "paused"]
-PositiveId = Annotated[int, Field(gt=0)]
+PositiveId = Annotated[int, Field(gt=0, le=9223372036854775807)]
 
 
 class Schema(BaseModel):
@@ -73,12 +73,36 @@ class StudentCreate(Schema):
     university_id: PositiveId
     full_name: Name
     study_group: ShortText
+    first_name: Name | None = None
+    last_name: Name | None = None
+    middle_name: Name | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def compose_name(cls, values):
+        if isinstance(values, dict) and "full_name" not in values and values.get("first_name") and values.get("last_name"):
+            values = dict(values)
+            values["full_name"] = " ".join(str(values[k]).strip() for k in ("last_name", "first_name", "middle_name") if values.get(k))
+        return values
+
+    @model_validator(mode="after")
+    def coherent_name(self):
+        if any((self.first_name, self.last_name, self.middle_name)):
+            if not self.first_name or not self.last_name:
+                raise ValueError("first_name and last_name are required together")
+            expected = " ".join(p for p in (self.last_name, self.first_name, self.middle_name) if p)
+            if self.full_name != expected:
+                raise ValueError("full_name must match the structured name")
+        return self
 
 
 class StudentUpdate(Schema):
     university_id: PositiveId | None = None
     full_name: Name | None = None
     study_group: ShortText | None = None
+    first_name: Name | None = None
+    last_name: Name | None = None
+    middle_name: Name | None = None
 
 
 class StudentRead(StudentCreate):
@@ -87,6 +111,7 @@ class StudentRead(StudentCreate):
 
 class TeamCreate(Schema):
     name: Name
+    university_id: PositiveId | None = None
 
 
 class TeamRead(TeamCreate):
@@ -150,11 +175,13 @@ class ProjectRead(ProjectCreate):
 class MeetingCreate(Schema):
     title: Name
     starts_at: AwareDatetime
+    description: LongText = ""
 
 
 class MeetingUpdate(Schema):
     title: Name | None = None
     starts_at: AwareDatetime | None = None
+    description: LongText | None = None
 
 
 class MeetingRead(MeetingCreate):
@@ -333,3 +360,58 @@ class ProjectOverviewRead(Schema):
     curators: list[AccountRead]
     periods: list[str]
     assignments: Page[ProjectAssignmentRead]
+
+
+class TeamFormCreate(TeamCreate):
+    members: list[MemberCreate] = Field(default_factory=list, max_length=100)
+
+
+class MemberEdit(MemberUpdate):
+    id: PositiveId
+
+
+class TeamFormUpdate(Schema):
+    name: Name | None = None
+    university_id: PositiveId | None = None
+    new_members: list[MemberCreate] = Field(default_factory=list, max_length=100)
+    member_updates: list[MemberEdit] = Field(default_factory=list, max_length=100)
+
+
+class TeamFormRead(TeamRead):
+    members: list[MemberRead]
+
+
+class ProfileUpdate(Schema):
+    full_name: Name | None = None
+    email: EmailStr | None = None
+
+    @model_validator(mode="after")
+    def reject_null(self):
+        if any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("Profile fields cannot be null")
+        return self
+
+
+class PasswordChange(Schema):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class ProjectListItem(ProjectRead):
+    curators: list[AccountRead]
+    current_teams: list[TeamRead]
+    teams_total: int
+
+
+class ProjectListRead(Page[ProjectListItem]):
+    as_of: date
+
+
+class DuplicateStudent(StudentRead):
+    university: UniversityRead
+
+
+class HomeRead(Schema):
+    statistics: StatisticsRead
+    my_projects: Page[ProjectRead]
+    upcoming_meetings: list[CalendarMeetingRead]
