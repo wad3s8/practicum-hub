@@ -17,7 +17,7 @@ def test_teams_filters_and_counts(client, graph):
         "full_name": "Second", "university_id": graph["university"]["id"], "study_group": "X",
     })
     create(client, headers, f"teams/{graph['team']['id']}/members", {
-        "student_id": second["id"], "joined_on": "2026-11-23",
+        "student_id": second["id"], "joined_on": "2026-11-23", "role": "Тестировщик",
     })
     result = client.get(path, headers=headers, params=params)
     assert result.status_code == 200, result.text
@@ -55,7 +55,7 @@ def test_student_periods_require_overlapping_membership_and_same_team(client, gr
     path = f"{PREFIX}/pages/students"
     other = create(client, headers, "teams", {"name": "Past"})
     create(client, headers, f"teams/{other['id']}/members", {
-        "student_id": graph["student"]["id"], "joined_on": "2025-02-01", "left_on": "2025-05-01",
+        "student_id": graph["student"]["id"], "joined_on": "2025-02-01", "left_on": "2025-05-01", "role": "Тимлид",
     })
     for period, start, end in [("Spring", "2025-01-01", "2025-06-01"),
                                 ("Before joining", "2024-01-01", "2024-06-01")]:

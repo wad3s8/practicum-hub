@@ -84,7 +84,8 @@ def graph(client, curator):
     )
     team = create("teams", {"name": "Alpha"})
     member = create(
-        f"teams/{team['id']}/members", {"student_id": student["id"], "joined_on": "2026-09-01"}
+        f"teams/{team['id']}/members",
+        {"student_id": student["id"], "joined_on": "2026-09-01", "role": "Аналитик"},
     )
     project = create(
         "projects", {"title": "Bank analytics", "expected_result": "Working prototype"}

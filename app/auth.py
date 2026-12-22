@@ -95,9 +95,12 @@ def change_password(payload: s.PasswordChange, db: Db, account: CurrentAccount):
 
 @router.patch("/accounts/{account_id}/access", response_model=s.AccountRead, tags=["Accounts"])
 def access(account_id: int, payload: s.AccountAccessUpdate, db: Db, admin: AdminAccount):
-    target = get_or_404(db, Account, account_id)
+    target = get_or_404(db, Account, account_id, lock=True)
     if target.id == admin.id and (payload.is_active is False or payload.system_role == "curator"):
         raise HTTPException(409, "You cannot disable or demote your own administrator account")
+    # Also invalidate pre-upgrade sessions when re-enabling a previously disabled account.
+    if payload.is_active is not None and payload.is_active != target.is_active:
+        target.token_version = Account.token_version + 1
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(target, field, value)
     return save(db, target)

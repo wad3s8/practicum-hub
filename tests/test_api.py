@@ -119,6 +119,15 @@ def test_deactivation_immediately_blocks_existing_token(client, admin, curator):
         ).status_code
         == 409
     )
+    assert client.patch(
+        f"{PREFIX}/accounts/{account['id']}/access", headers=admin, json={"is_active": True},
+    ).status_code == 200
+    assert client.get(f"{PREFIX}/auth/me", headers=headers).status_code == 401
+    login = client.post(f"{PREFIX}/auth/login", json={"email": account["email"], "password": PASSWORD})
+    assert login.status_code == 200
+    assert client.get(f"{PREFIX}/auth/me", headers={
+        "Authorization": "Bearer " + login.json()["access_token"],
+    }).status_code == 200
 
 
 def test_complete_workflow_and_project_period_history(client, graph):
@@ -173,7 +182,7 @@ def test_complete_workflow_and_project_period_history(client, graph):
 def test_member_history_and_multiple_teams(client, graph):
     g, h = graph, graph["headers"]
     path = f"{PREFIX}/teams/{g['team']['id']}/members"
-    payload = {"student_id": g["student"]["id"], "joined_on": "2027-01-01"}
+    payload = {"student_id": g["student"]["id"], "joined_on": "2027-01-01", "role": "Аналитик"}
     assert client.post(path, headers=h, json=payload).status_code == 409
     assert (
         client.patch(
@@ -197,7 +206,7 @@ def test_member_history_and_multiple_teams(client, graph):
         client.patch(
             f"{PREFIX}/teams/{second['id']}/members/{g['member']['id']}",
             headers=h,
-            json={"role": "lead"},
+            json={"role": "Тимлид"},
         ).status_code
         == 404
     )

@@ -1,0 +1,9 @@
+# Isolated, disposable stack for UI and API writes. No volume from the demo is mounted.
+services:
+  db:
+    volumes: !override []
+    tmpfs:
+      - /var/lib/postgresql/data
+  client:
+    image: practicum-qa-client:latest
+    pull_policy: never

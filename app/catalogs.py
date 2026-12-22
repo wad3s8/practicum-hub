@@ -4,42 +4,23 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 
 from app import models as m
 from app import schemas as s
-from app.pages import FilterId, assignment_summary, on_date, page
+from app.pages import FilterId, active_assignments, current_projects, membership_ids, page
 from app.resources import Limit, Offset
 from app.security import CurrentAccount, Db, current_account
-from app.services import get_or_404
+from app.services import get_or_404, my_assignment, on_date, overlap, today
 
 router = APIRouter(dependencies=[Depends(current_account)])
 Search = Annotated[str | None, Query(max_length=200)]
 Period = Annotated[str | None, Query(min_length=1, max_length=100)]
 
 
-def overlap():
-    return and_(
-        m.TeamMember.team_id == m.ProjectTeam.team_id,
-        or_(m.TeamMember.left_on.is_(None), m.ProjectTeam.starts_on <= m.TeamMember.left_on),
-        or_(m.ProjectTeam.ends_on.is_(None), m.TeamMember.joined_on <= m.ProjectTeam.ends_on),
-    )
-
-
-def active_assignments(day):
-    return and_(m.ProjectTeam.status == "active",
-                on_date(m.ProjectTeam.starts_on, m.ProjectTeam.ends_on, day))
-
-
-def current_projects(db, team_ids, day):
-    result = {}
-    if team_ids:
-        rows = db.execute(select(m.ProjectTeam, m.Project.title).join(m.Project).where(
-            m.ProjectTeam.team_id.in_(team_ids), active_assignments(day),
-        ).order_by(m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc()))
-        for assignment, title in rows:
-            result.setdefault(assignment.team_id, []).append(assignment_summary(assignment, title))
-    return result
+@router.get("/lookups/today", response_model=date, tags=["Lookups"])
+def practicum_day(db: Db):
+    return today(db)
 
 
 @router.get("/pages/teams", response_model=s.TeamListRead, tags=["Teams"])
@@ -49,7 +30,7 @@ def team_list(
     status: Literal["active", "inactive"] | None = None, mine_only: bool = False,
     offset: Offset = 0, limit: Limit = 50,
 ):
-    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    day = as_of or today(db)
     query = select(m.Team)
     if q:
         query = query.where(m.Team.name.icontains(q.strip(), autoescape=True))
@@ -63,15 +44,9 @@ def team_list(
         query = query.where(m.Team.id.in_(active) if status == "active" else m.Team.id.not_in(active))
     if mine_only:
         # Either a project curator or an active curator of this assignment.
-        owned = select(m.ProjectTeam.team_id).where(active_assignments(day), or_(
-            m.ProjectTeam.project_id.in_(select(m.ProjectCurator.project_id).where(
-                m.ProjectCurator.account_id == account.id,
-            )),
-            m.ProjectTeam.id.in_(select(m.ProjectTeamCurator.project_team_id).where(
-                m.ProjectTeamCurator.account_id == account.id,
-                on_date(m.ProjectTeamCurator.joined_on, m.ProjectTeamCurator.left_on, day),
-            )),
-        ))
+        owned = select(m.ProjectTeam.team_id).where(
+            active_assignments(day), my_assignment(account.id, day)
+        )
         query = query.where(m.Team.id.in_(owned))
     result = page(db, query.order_by(m.Team.name, m.Team.id), offset, limit)
     ids = [team.id for team in result["items"]]
@@ -107,7 +82,7 @@ def project_list(
     status: s.ProjectStatus | None = None, mine_only: bool = False,
     offset: Offset = 0, limit: Limit = 50,
 ):
-    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    day = as_of or today(db)
     query = select(m.Project)
     if q:
         query = query.where(m.Project.title.icontains(q, autoescape=True) | m.Project.description.icontains(q, autoescape=True))
@@ -171,7 +146,7 @@ def student_list(
     university_id: FilterId | None = None, team_id: FilterId | None = None,
     period_name: Period = None, offset: Offset = 0, limit: Limit = 50,
 ):
-    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    day = as_of or today(db)
     query = select(m.Student)
     if q:
         query = query.where(m.Student.full_name.icontains(q.strip(), autoescape=True)
@@ -196,8 +171,11 @@ def student_list(
         universities = {u.id: u for u in db.scalars(select(m.University).where(
             m.University.id.in_({student.university_id for student in result["items"]}),
         ))}
-        current = db.execute(select(m.TeamMember, m.Team.name).join(m.Team).where(
+        member_ids = membership_ids(
             m.TeamMember.student_id.in_(ids), on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day),
+        )
+        current = db.execute(select(m.TeamMember, m.Team.name).join(m.Team).where(
+            m.TeamMember.id.in_(member_ids),
         ).order_by(m.TeamMember.id)).all()
         projects = current_projects(db, {member.team_id for member, _ in current}, day)
         for member, name in current:

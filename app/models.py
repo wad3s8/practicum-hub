@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Identity,
     Index,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -114,19 +115,80 @@ class ProjectCurator(Base):
 
     project_id: Mapped[int] = mapped_column(ForeignKey("project.id"), primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("account.id"), primary_key=True, index=True)
+    # Original curators also cover imported meetings predating project creation.
+    joined_on: Mapped[date | None] = mapped_column(Date)
+
+
+class FormerProjectCurator(Base):
+    __tablename__ = "former_project_curator"
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("project.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"), primary_key=True)
+    left_on: Mapped[date] = mapped_column(Date, primary_key=True)
+    joined_on: Mapped[date | None] = mapped_column(Date)
 
 
 class Meeting(Base):
     __tablename__ = "meeting"
-    __table_args__ = (Index("ix_meeting_team_start", "team_id", "starts_at", "id"),)
+    __table_args__ = (
+        Index("ix_meeting_team_start", "team_id", "starts_at", "id"),
+        CheckConstraint("ends_at IS NULL OR ends_at > starts_at", name="times"),
+        CheckConstraint(
+            "status IN ('scheduled', 'inProgress', 'completed', 'canceled')", name="status"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     team_id: Mapped[int] = mapped_column(ForeignKey("team.id", ondelete="RESTRICT"))
     title: Mapped[str] = mapped_column(String(200))
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), server_default="scheduled")
+    location: Mapped[str] = mapped_column(Text, server_default="")
+    minutes: Mapped[str] = mapped_column(Text, server_default="")
+    project_team_id: Mapped[int | None] = mapped_column(
+        ForeignKey("project_team.id", ondelete="RESTRICT"), index=True
+    )
+    version: Mapped[int] = mapped_column(BigInteger, server_default="1")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     ktalk_room_key: Mapped[UUID] = mapped_column(server_default=text("gen_random_uuid()"), unique=True)
     ktalk_url: Mapped[str | None] = mapped_column(String(255))
+
+
+class MeetingAttendance(Base):
+    __tablename__ = "meeting_attendance"
+    __table_args__ = (
+        CheckConstraint("num_nonnulls(student_id, account_id) = 1", name="participant"),
+        UniqueConstraint("meeting_id", "student_id", name="uq_meeting_attendance_student"),
+        UniqueConstraint("meeting_id", "account_id", name="uq_meeting_attendance_account"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    meeting_id: Mapped[int] = mapped_column(ForeignKey("meeting.id", ondelete="CASCADE"))
+    student_id: Mapped[int | None] = mapped_column(ForeignKey("student.id", ondelete="RESTRICT"))
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("account.id", ondelete="RESTRICT"))
+    present: Mapped[bool] = mapped_column(Boolean)
+
+
+class MeetingTask(Base):
+    __tablename__ = "meeting_task"
+    __table_args__ = (
+        CheckConstraint("num_nonnulls(student_id, account_id) <= 1", name="owner"),
+        CheckConstraint("length(btrim(title)) > 0", name="title"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    meeting_id: Mapped[int] = mapped_column(
+        ForeignKey("meeting.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(Text)
+    student_id: Mapped[int | None] = mapped_column(ForeignKey("student.id", ondelete="RESTRICT"))
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("account.id", ondelete="RESTRICT"))
+    role: Mapped[str | None] = mapped_column(String(100))
+    done: Mapped[bool] = mapped_column(Boolean, default=False)
+    position: Mapped[int]
 
 
 class ProjectTeam(Base):
@@ -172,3 +234,34 @@ class ProjectTeamCurator(Base):
     )
     joined_on: Mapped[date] = mapped_column(Date)
     left_on: Mapped[date | None] = mapped_column(Date)
+
+
+class Artifact(Base):
+    __tablename__ = "artifact"
+    __table_args__ = (CheckConstraint("url ~* '^https?://'", name="url"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    project_team_id: Mapped[int] = mapped_column(
+        ForeignKey("project_team.id", ondelete="RESTRICT"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(200))
+    url: Mapped[str] = mapped_column(String(2083))
+
+
+class Grade(Base):
+    __tablename__ = "grade"
+    __table_args__ = (
+        CheckConstraint("checkpoint BETWEEN 1 AND 3", name="checkpoint"),
+        CheckConstraint("score BETWEEN 0 AND 100", name="score"),
+    )
+
+    project_team_id: Mapped[int] = mapped_column(
+        ForeignKey("project_team.id", ondelete="RESTRICT"), primary_key=True
+    )
+    student_id: Mapped[int] = mapped_column(
+        ForeignKey("student.id", ondelete="RESTRICT"), primary_key=True
+    )
+    checkpoint: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    score: Mapped[int | None] = mapped_column(SmallInteger)
+    comment: Mapped[str] = mapped_column(Text, default="")
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id", ondelete="RESTRICT"))

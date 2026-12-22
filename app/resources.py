@@ -1,22 +1,29 @@
-from typing import Annotated
+from datetime import timedelta
+from typing import Annotated, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import update as sql_update
 
 from app import models as m
 from app import schemas as s
-from app.ktalk import create_room
 from app.security import CurrentAccount, Db, current_account
 from app.services import (
+    apply_values,
     commit,
     delete_unreferenced,
+    flush,
     get_or_404,
     list_records,
+    local_date,
     merged_values,
+    my_assignment,
+    overlap,
     save,
+    today,
     update,
 )
+from app.work import check_recorded_curators, check_recorded_students, locked_assignment
 
 router = APIRouter(dependencies=[Depends(current_account)])
 Offset = Annotated[int, Query(ge=0)]
@@ -63,7 +70,7 @@ def check_student_duplicate(db, payload: s.StudentCreate, allow_duplicate: bool,
         raise HTTPException(
             409,
             {
-                "message": "Possible duplicate student. Review matches; use allow_duplicate=true to confirm.",
+                "message": "Студент с таким ФИО, вузом и группой уже есть. Проверьте совпадение.",
                 "student_ids": candidates,
             },
         )
@@ -105,21 +112,23 @@ def student(student_id: int, db: Db):
 
 @router.patch("/students/{student_id}", response_model=s.StudentRead, tags=["Students"])
 def edit_student(student_id: int, payload: s.StudentUpdate, db: Db, allow_duplicate: bool = False):
-    item = get_or_404(db, m.Student, student_id)
+    item = get_or_404(db, m.Student, student_id, lock=True)
     fields = payload.model_dump(exclude_unset=True)
     name_fields = {"first_name", "last_name", "middle_name"}
     if name_fields & fields.keys():
         if "full_name" in fields:
-            raise HTTPException(422, "Update full_name or structured name fields, not both")
+            raise HTTPException(422, "Выберите один способ изменения ФИО.")
         parts = {k: fields.get(k, getattr(item, k)) for k in name_fields}
+        if not parts["first_name"] or not parts["last_name"]:
+            raise HTTPException(422, "Укажите и имя, и фамилию студента.")
         fields["full_name"] = " ".join(parts[k] for k in ("last_name", "first_name", "middle_name") if parts[k])
     elif "full_name" in fields:
         fields.update(dict.fromkeys(name_fields))
-    payload = s.StudentUpdate(**fields)
-    values = merged_values(item, payload, s.StudentCreate)
+    values = merged_values(item, fields, s.StudentCreate)
     get_or_404(db, m.University, values.university_id)
     check_student_duplicate(db, values, allow_duplicate, exclude_id=student_id)
-    return update(db, item, payload, s.StudentCreate)
+    apply_values(item, values)
+    return save(db, item)
 
 
 @router.delete("/students/{student_id}", status_code=204, tags=["Students"])
@@ -146,11 +155,7 @@ def create_team(payload: s.TeamFormCreate, db: Db):
         get_or_404(db, m.Student, member.student_id)
     item = m.Team(**payload.model_dump(exclude={"members"}))
     db.add(item)
-    try:
-        db.flush()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(409, "Conflicting team data") from exc
+    flush(db)
     for member in payload.members:
         db.add(m.TeamMember(team_id=item.id, **member.model_dump()))
     commit(db)
@@ -183,15 +188,14 @@ def team_form(team_id: int, db: Db):
     ).all()}
 
 
-@router.get("/lookups/team-roles", response_model=list[str], tags=["Lookups"])
+@router.get("/lookups/team-roles", response_model=list[s.TeamRole], tags=["Lookups"])
 def team_roles():
-    return ["Тимлид", "Аналитик", "Дизайнер", "Backend-разработчик", "Frontend-разработчик", "Тестировщик", "member"]
+    return list(get_args(s.TeamRole))
 
 
 @router.patch("/teams/{team_id}", response_model=s.TeamRead, tags=["Teams"])
 def edit_team(team_id: int, payload: s.TeamFormUpdate, db: Db):
-    item = get_or_404(db, m.Team, team_id)
-    db.refresh(item, with_for_update=True)
+    item = get_or_404(db, m.Team, team_id, lock=True)
     fields = payload.model_dump(exclude_unset=True, exclude={"new_members", "member_updates"})
     values = merged_values(item, s.TeamFormUpdate(**fields), s.TeamCreate)
     if values.university_id is not None:
@@ -203,23 +207,19 @@ def edit_team(team_id: int, payload: s.TeamFormUpdate, db: Db):
         member = get_or_404(db, m.TeamMember, patch.id)
         if member.team_id != team_id:
             raise HTTPException(404, "Membership not found in this team")
-        validated = merged_values(member, s.MemberUpdate(**patch.model_dump(exclude={"id"}, exclude_unset=True)), s.MemberCreate)
+        validated = merged_values(member, patch.model_dump(exclude={"id"}, exclude_unset=True), s.MemberFields)
         changes.append((member, validated))
     for member in payload.new_members:
         get_or_404(db, m.Student, member.student_id)
-    for field, value in values.model_dump().items():
-        setattr(item, field, value)
+    apply_values(item, values)
     for member, validated in changes:
-        for field, value in validated.model_dump().items():
-            setattr(member, field, value)
+        apply_values(member, validated)
     # Flush closed memberships before adding a returning student.
-    try:
-        db.flush()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(409, "Conflicting membership changes") from exc
+    flush(db)
     for member in payload.new_members:
         db.add(m.TeamMember(team_id=team_id, **member.model_dump()))
+    if changes:
+        check_recorded_students(db, team_id)
     commit(db)
     db.refresh(item)
     return item
@@ -231,64 +231,11 @@ def delete_team(team_id: int, db: Db):
     return Response(status_code=204)
 
 
-def team_meetings_query(team_id: int):
-    return select(m.Meeting).where(m.Meeting.team_id == team_id).order_by(
-        m.Meeting.starts_at, m.Meeting.id
-    )
-
-
-@router.post("/teams/{team_id}/meetings", response_model=s.MeetingRead, status_code=201, tags=["Meetings"])
-def create_meeting(team_id: int, payload: s.MeetingCreate, db: Db):
-    get_or_404(db, m.Team, team_id)
-    return save(db, m.Meeting(team_id=team_id, **payload.model_dump()))
-
-
-@router.get("/teams/{team_id}/meetings", response_model=list[s.MeetingRead], tags=["Meetings"])
-def team_meetings(team_id: int, db: Db, offset: Offset = 0, limit: Limit = 50):
-    get_or_404(db, m.Team, team_id)
-    return db.scalars(team_meetings_query(team_id).offset(offset).limit(limit)).all()
-
-
-@router.get("/teams/{team_id}/meetings/next", response_model=s.MeetingRead | None, tags=["Meetings"])
-def next_meeting(team_id: int, db: Db):
-    get_or_404(db, m.Team, team_id)
-    return db.scalar(team_meetings_query(team_id).where(m.Meeting.starts_at >= func.now()).limit(1))
-
-
-@router.get("/meetings/{meeting_id}", response_model=s.MeetingRead, tags=["Meetings"])
-def meeting(meeting_id: int, db: Db):
-    return get_or_404(db, m.Meeting, meeting_id)
-
-
-@router.patch("/meetings/{meeting_id}", response_model=s.MeetingRead, tags=["Meetings"])
-def edit_meeting(meeting_id: int, payload: s.MeetingUpdate, db: Db):
-    return update(db, get_or_404(db, m.Meeting, meeting_id), payload, s.MeetingCreate)
-
-
-@router.put("/meetings/{meeting_id}/ktalk-room", response_model=s.MeetingRead, tags=["Meetings"])
-def attach_ktalk_room(meeting_id: int, db: Db):
-    if not 0 < meeting_id <= 9223372036854775807:
-        raise HTTPException(404, "Meeting not found")
-    item = db.get(m.Meeting, meeting_id, with_for_update=True)
-    if item is None:
-        raise HTTPException(404, "Meeting not found")
-    if item.ktalk_url:
-        return item
-    item.ktalk_url = create_room(item.ktalk_room_key, item.title)
-    return save(db, item)
-
-
-@router.delete("/meetings/{meeting_id}", status_code=204, tags=["Meetings"])
-def delete_meeting(meeting_id: int, db: Db):
-    delete_unreferenced(db, get_or_404(db, m.Meeting, meeting_id))
-    return Response(status_code=204)
-
-
 @router.post(
     "/teams/{team_id}/members", response_model=s.MemberRead, status_code=201, tags=["Team members"]
 )
 def add_member(team_id: int, payload: s.MemberCreate, db: Db):
-    get_or_404(db, m.Team, team_id)
+    get_or_404(db, m.Team, team_id, lock=True)
     get_or_404(db, m.Student, payload.student_id)
     return save(db, m.TeamMember(team_id=team_id, **payload.model_dump()))
 
@@ -306,10 +253,27 @@ def members(team_id: int, db: Db, active_only: bool = False, offset: Offset = 0,
     "/teams/{team_id}/members/{member_id}", response_model=s.MemberRead, tags=["Team members"]
 )
 def edit_member(team_id: int, member_id: int, payload: s.MemberUpdate, db: Db):
+    get_or_404(db, m.Team, team_id, lock=True)
     item = get_or_404(db, m.TeamMember, member_id)
     if item.team_id != team_id:
         raise HTTPException(404, "Membership not found in this team")
-    return update(db, item, payload, s.MemberCreate)
+    apply_values(item, merged_values(item, payload, s.MemberFields))
+    check_recorded_students(db, team_id)
+    return save(db, item)
+
+
+@router.delete("/teams/{team_id}/members/{member_id}", status_code=204, tags=["Team members"])
+def cancel_future_membership(team_id: int, member_id: int, db: Db):
+    get_or_404(db, m.Team, team_id, lock=True)
+    item = get_or_404(db, m.TeamMember, member_id)
+    if item.team_id != team_id:
+        raise HTTPException(404, "Студент не входит в эту команду.")
+    if item.joined_on <= today(db):
+        raise HTTPException(409, "Участие уже началось. Укажите дату выхода из команды.")
+    db.delete(item)
+    check_recorded_students(db, team_id)
+    commit(db)
+    return Response(status_code=204)
 
 
 def selected_curators(db, ids):
@@ -360,11 +324,41 @@ def project(project_id: int, db: Db):
 
 @router.patch("/projects/{project_id}", response_model=s.ProjectRead, tags=["Projects"])
 def edit_project(project_id: int, payload: s.ProjectUpdate, db: Db):
-    item = get_or_404(db, m.Project, project_id)
+    item = get_or_404(db, m.Project, project_id, lock=True)
     fields = payload.model_dump(exclude_unset=True, exclude={"curator_ids"})
     if "curator_ids" in payload.model_fields_set:
-        item.curators = selected_curators(db, payload.curator_ids)
+        change_project_curators(db, item, selected_curators(db, payload.curator_ids))
     return update(db, item, s.ProjectUpdate(**fields), s.ProjectFields)
+
+
+def change_project_curators(db, project, accounts):
+    """Keep earlier calendars intact when the project's current curators change."""
+    day = today(db)
+    old = {row.account_id: row.joined_on for row in db.scalars(select(m.ProjectCurator).where(
+        m.ProjectCurator.project_id == project.id,
+    ))}
+    new = {account.id for account in accounts}
+    if old.keys() == new:
+        return
+    has_history = old or db.scalar(select(m.FormerProjectCurator.account_id).where(
+        m.FormerProjectCurator.project_id == project.id,
+    ).limit(1)) or db.scalar(select(m.Meeting.id).join(m.ProjectTeam).where(
+        m.ProjectTeam.project_id == project.id, local_date(m.Meeting.starts_at) < day,
+    ).limit(1))
+    for aid in old.keys() - new:
+        if old[aid] is None or old[aid] < day:
+            db.add(m.FormerProjectCurator(
+                project_id=project.id, account_id=aid, joined_on=old[aid],
+                left_on=day - timedelta(days=1),
+            ))
+    project.curators = accounts
+    flush(db)
+    if has_history and new - old.keys():
+        db.execute(sql_update(m.ProjectCurator).where(
+            m.ProjectCurator.project_id == project.id,
+            m.ProjectCurator.account_id.in_(new - old.keys()),
+        ).values(joined_on=day))
+    check_recorded_curators(db, m.ProjectTeam.project_id == project.id)
 
 
 @router.delete("/projects/{project_id}", status_code=204, tags=["Projects"])
@@ -376,15 +370,22 @@ def delete_project(project_id: int, db: Db):
 @router.post(
     "/project-teams", response_model=s.ProjectTeamRead, status_code=201, tags=["Project teams"]
 )
-def create_assignment(payload: s.ProjectTeamCreate, db: Db):
+def create_assignment(payload: s.ProjectTeamForm, db: Db):
     get_or_404(db, m.Project, payload.project_id)
-    get_or_404(db, m.Team, payload.team_id)
-    return save(db, m.ProjectTeam(**payload.model_dump()))
+    get_or_404(db, m.Team, payload.team_id, lock=True)
+    item = m.ProjectTeam(**payload.model_dump(exclude={"artifacts"}))
+    db.add(item)
+    flush(db)
+    for link in payload.artifacts:
+        db.add(m.Artifact(project_team_id=item.id, **link.model_dump()))
+    commit(db)
+    return item
 
 
-@router.get("/project-teams", response_model=list[s.ProjectTeamRead], tags=["Project teams"])
+@router.get("/project-teams", response_model=list[s.ProjectTeamListItem], tags=["Project teams"])
 def assignments(
     db: Db,
+    account: CurrentAccount,
     project_id: s.PositiveId | None = None,
     team_id: s.PositiveId | None = None,
     curator_id: s.PositiveId | None = None,
@@ -410,7 +411,17 @@ def assignments(
                 )
             )
         )
-    return list_records(db, m.ProjectTeam, offset, limit, *filters)
+    members_count = select(func.count(func.distinct(m.TeamMember.student_id))).where(
+        overlap()
+    ).scalar_subquery()
+    rows = db.execute(
+        select(m.ProjectTeam, members_count, my_assignment(account.id, today(db)))
+        .where(*filters).order_by(m.ProjectTeam.id).offset(offset).limit(limit)
+    )
+    return [
+        {**s.ProjectTeamRead.model_validate(item).model_dump(), "members_count": count, "mine": mine}
+        for item, count, mine in rows
+    ]
 
 
 @router.get(
@@ -424,12 +435,16 @@ def assignment(assignment_id: int, db: Db):
     "/project-teams/{assignment_id}", response_model=s.ProjectTeamRead, tags=["Project teams"]
 )
 def edit_assignment(assignment_id: int, payload: s.ProjectTeamUpdate, db: Db):
-    return update(db, get_or_404(db, m.ProjectTeam, assignment_id), payload, s.ProjectTeamCreate)
+    item = locked_assignment(db, assignment_id)
+    apply_values(item, merged_values(item, payload, s.ProjectTeamCreate))
+    if "starts_on" in payload.model_fields_set or "ends_on" in payload.model_fields_set:
+        check_recorded_students(db, item.team_id)
+    return save(db, item)
 
 
 @router.delete("/project-teams/{assignment_id}", status_code=204, tags=["Project teams"])
 def delete_assignment(assignment_id: int, db: Db):
-    delete_unreferenced(db, get_or_404(db, m.ProjectTeam, assignment_id))
+    delete_unreferenced(db, locked_assignment(db, assignment_id))
     return Response(status_code=204)
 
 
@@ -440,7 +455,7 @@ def delete_assignment(assignment_id: int, db: Db):
     tags=["Project team curators"],
 )
 def add_curator(assignment_id: int, payload: s.CuratorCreate, db: Db):
-    get_or_404(db, m.ProjectTeam, assignment_id)
+    locked_assignment(db, assignment_id)
     account = get_or_404(db, m.Account, payload.account_id)
     if account.system_role != "curator" or not account.is_active:
         raise HTTPException(422, "An active curator account is required")
@@ -468,7 +483,10 @@ def curators(
     tags=["Project team curators"],
 )
 def edit_curator(assignment_id: int, curator_id: int, payload: s.CuratorUpdate, db: Db):
+    locked_assignment(db, assignment_id)
     item = get_or_404(db, m.ProjectTeamCurator, curator_id)
     if item.project_team_id != assignment_id:
         raise HTTPException(404, "Curator assignment not found in this project team")
-    return update(db, item, payload, s.CuratorCreate)
+    apply_values(item, merged_values(item, payload, s.CuratorCreate))
+    check_recorded_curators(db, m.ProjectTeam.id == assignment_id)
+    return save(db, item)

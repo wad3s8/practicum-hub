@@ -14,7 +14,7 @@ def test_student_overview_multiple_teams_and_date_boundaries(client, graph):
     team = create(client, headers, "teams", {"name": "Second team"})
     create(client, headers, f"teams/{team['id']}/members", {
         "student_id": graph["student"]["id"], "joined_on": "2026-10-01", "left_on": "2026-11-23",
-        "role": "designer",
+        "role": "Дизайнер",
     })
     result = client.get(path, headers=headers, params={"as_of": "2026-11-23"})
     assert result.status_code == 200, result.text
@@ -25,7 +25,7 @@ def test_student_overview_multiple_teams_and_date_boundaries(client, graph):
     first, second = body["memberships"]["items"]
     assert first["projects"][0]["project_title"] == graph["project"]["title"]
     assert second["team_name"] == "Second team"
-    assert second["role"] == "designer"
+    assert second["role"] == "Дизайнер"
     assert second["projects"] == []
     assert client.get(path, headers=headers, params={"as_of": "2026-11-24"}).json()["memberships"]["total"] == 1
     assert client.get(path, headers=headers, params={"as_of": "2026-08-31"}).json()["memberships"]["total"] == 0
@@ -41,7 +41,7 @@ def test_team_overview_roster_history_period_selection_and_meetings(client, grap
     path = f"{PREFIX}/teams/{team_id}/overview"
     other = create(client, headers, "teams", {"name": "Previous team"})
     create(client, headers, f"teams/{other['id']}/members", {
-        "student_id": graph["student"]["id"], "joined_on": "2025-02-01", "left_on": "2025-05-31",
+        "student_id": graph["student"]["id"], "joined_on": "2025-02-01", "left_on": "2025-05-31", "role": "Тимлид",
     })
     prior = create(client, headers, "project-teams", {
         "team_id": other["id"], "project_id": graph["project"]["id"], "period_name": "Spring 2025",

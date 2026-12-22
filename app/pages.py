@@ -9,9 +9,10 @@ from sqlalchemy import and_, func, or_, select
 
 from app import models as m
 from app import schemas as s
-from app.resources import Limit, Offset, team_meetings_query
+from app.meetings import calendar_views, next_for_team, upcoming
+from app.resources import Limit, Offset
 from app.security import CurrentAccount, Db, current_account
-from app.services import get_or_404
+from app.services import get_or_404, on_date, overlap, today
 
 router = APIRouter(dependencies=[Depends(current_account)])
 QueryText = Annotated[str, Query(min_length=1, max_length=200)]
@@ -23,20 +24,43 @@ def home(db: Db, account: CurrentAccount):
     projects = page(db, select(m.Project).where(m.Project.curators.any(m.Account.id == account.id))
                     .order_by(m.Project.id.desc()), 0, 5)
     meetings = db.execute(select(m.Meeting, m.Team.name).join(m.Team)
-                          .where(m.Meeting.starts_at >= func.now())
-                          .order_by(m.Meeting.starts_at, m.Meeting.id).limit(5))
-    return {"statistics": statistics(db), "my_projects": projects, "upcoming_meetings": [
-        {**s.MeetingRead.model_validate(meeting).model_dump(), "team_name": name}
-        for meeting, name in meetings
-    ]}
-
-
-def on_date(start, end, day):
-    return and_(start <= day, or_(end.is_(None), end >= day))
+                          .where(upcoming())
+                          .order_by(m.Meeting.starts_at, m.Meeting.id).limit(5)).all()
+    return {"statistics": statistics(db), "my_projects": projects,
+            "upcoming_meetings": calendar_views(db, meetings, account.id)}
 
 
 def assignment_summary(assignment, title):
     return {**s.ProjectTeamRead.model_validate(assignment).model_dump(), "project_title": title}
+
+
+def active_assignments(day):
+    return and_(m.ProjectTeam.status == "active",
+                on_date(m.ProjectTeam.starts_on, m.ProjectTeam.ends_on, day))
+
+
+def current_projects(db, team_ids, day):
+    """Keep the most recent assignment per project for legacy overlapping periods."""
+    result = {}
+    if team_ids:
+        rows = db.execute(select(m.ProjectTeam, m.Project.title).join(m.Project).where(
+            m.ProjectTeam.team_id.in_(team_ids), active_assignments(day),
+        ).order_by(m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc()))
+        seen = set()
+        for assignment, title in rows:
+            key = assignment.team_id, assignment.project_id
+            if key not in seen:
+                seen.add(key)
+                result.setdefault(assignment.team_id, []).append(assignment_summary(assignment, title))
+    return result
+
+
+def membership_ids(*filters):
+    """One membership per student and team, keeping history endpoints unfiltered."""
+    return (select(m.TeamMember.id).where(*filters)
+            .distinct(m.TeamMember.team_id, m.TeamMember.student_id)
+            .order_by(m.TeamMember.team_id, m.TeamMember.student_id,
+                      m.TeamMember.joined_on.desc(), m.TeamMember.id.desc()))
 
 
 @router.get("/students/{student_id}/overview", response_model=s.StudentOverviewRead, tags=["Students"])
@@ -44,22 +68,16 @@ def student_overview(
     student_id: int, db: Db, as_of: date | None = None, offset: Offset = 0, limit: Limit = 50,
 ):
     student = get_or_404(db, m.Student, student_id)
-    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
-    query = select(m.TeamMember, m.Team.name).join(m.Team).where(
+    day = as_of or today(db)
+    ids = membership_ids(
         m.TeamMember.student_id == student_id,
         on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day),
     )
+    query = select(m.TeamMember, m.Team.name).join(m.Team).where(m.TeamMember.id.in_(ids))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.execute(query.order_by(m.TeamMember.id).offset(offset).limit(limit)).all()
     team_ids = [member.team_id for member, _ in rows]
-    projects = {}
-    if team_ids:
-        assignments = db.execute(select(m.ProjectTeam, m.Project.title).join(m.Project).where(
-            m.ProjectTeam.team_id.in_(team_ids), m.ProjectTeam.status == "active",
-            on_date(m.ProjectTeam.starts_on, m.ProjectTeam.ends_on, day),
-        ).order_by(m.ProjectTeam.starts_on.desc(), m.ProjectTeam.id.desc()))
-        for assignment, title in assignments:
-            projects.setdefault(assignment.team_id, []).append(assignment_summary(assignment, title))
+    projects = current_projects(db, team_ids, day)
     return {
         "student": student, "university": get_or_404(db, m.University, student.university_id),
         "as_of": day, "memberships": {"total": total, "items": [
@@ -72,12 +90,12 @@ def student_overview(
 
 @router.get("/teams/{team_id}/overview", response_model=s.TeamOverviewRead, tags=["Teams"])
 def team_overview(
-    team_id: int, db: Db, as_of: date | None = None,
+    team_id: int, db: Db, account: CurrentAccount, as_of: date | None = None,
     project_team_id: FilterId | None = None,
     members_offset: Offset = 0, projects_offset: Offset = 0, limit: Limit = 50,
 ):
     team = get_or_404(db, m.Team, team_id)
-    day = as_of if as_of is not None else db.scalar(select(func.current_date()))
+    day = as_of or today(db)
     member_filter = on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day)
     if project_team_id is not None:
         selected = get_or_404(db, m.ProjectTeam, project_team_id)
@@ -87,10 +105,12 @@ def team_overview(
             or_(m.TeamMember.left_on.is_(None), m.TeamMember.left_on >= selected.starts_on),
             m.TeamMember.joined_on <= selected.ends_on if selected.ends_on else True,
         )
+    # Returning students count once in a period, even across several memberships.
+    member_ids = membership_ids(m.TeamMember.team_id == team_id, member_filter)
     roster = (select(m.TeamMember, m.Student, m.University).select_from(m.TeamMember)
               .join(m.Student, m.Student.id == m.TeamMember.student_id)
               .join(m.University, m.University.id == m.Student.university_id)
-              .where(m.TeamMember.team_id == team_id, member_filter))
+              .where(m.TeamMember.id.in_(member_ids)))
     members_total = db.scalar(select(func.count()).select_from(roster.subquery()))
     universities = db.scalars(select(m.University).where(m.University.id.in_(
         roster.with_only_columns(m.University.id)
@@ -106,11 +126,7 @@ def team_overview(
         history = db.execute(
             select(m.TeamMember, m.Team.name, m.ProjectTeam, m.Project.title)
             .join(m.Team, m.Team.id == m.TeamMember.team_id)
-            .join(m.ProjectTeam, and_(
-                m.ProjectTeam.team_id == m.TeamMember.team_id,
-                or_(m.TeamMember.left_on.is_(None), m.ProjectTeam.starts_on <= m.TeamMember.left_on),
-                or_(m.ProjectTeam.ends_on.is_(None), m.TeamMember.joined_on <= m.ProjectTeam.ends_on),
-            ))
+            .join(m.ProjectTeam, overlap())
             .join(m.Project, m.Project.id == m.ProjectTeam.project_id)
             .where(m.TeamMember.student_id.in_(student_ids), m.TeamMember.team_id != team_id,
                    m.TeamMember.joined_on <= day, m.ProjectTeam.starts_on <= day)
@@ -143,9 +159,7 @@ def team_overview(
              "other_practicums": other.get(student.id, [])}
             for member, student, university in rows
         ]},
-        "next_meeting": db.scalar(team_meetings_query(team_id).where(
-            m.Meeting.starts_at >= func.now()
-        ).limit(1)),
+        "next_meeting": next_for_team(db, team_id, account.id, project_team_id),
     }
 
 
@@ -177,7 +191,9 @@ def search(db: Db, q: QueryText, offset: Offset = 0, limit: Limit = 50):
 @router.get("/meetings", response_model=s.MeetingPage, tags=["Meetings"])
 def calendar(
     db: Db,
+    account: CurrentAccount,
     team_id: FilterId | None = None,
+    project_team_id: FilterId | None = None,
     starts_from: AwareDatetime | None = None,
     starts_before: AwareDatetime | None = None,
     q: Annotated[str | None, Query(max_length=200)] = None,
@@ -190,6 +206,9 @@ def calendar(
     if team_id is not None:
         get_or_404(db, m.Team, team_id)
         query = query.where(m.Meeting.team_id == team_id)
+    if project_team_id is not None:
+        get_or_404(db, m.ProjectTeam, project_team_id)
+        query = query.where(m.Meeting.project_team_id == project_team_id)
     if starts_from is not None:
         query = query.where(m.Meeting.starts_at >= starts_from)
     if starts_before is not None:
@@ -197,11 +216,8 @@ def calendar(
     if q:
         query = query.where(m.Meeting.title.icontains(q, autoescape=True))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    rows = db.execute(query.order_by(m.Meeting.starts_at, m.Meeting.id).offset(offset).limit(limit))
-    return {"total": total, "items": [
-        {**s.MeetingRead.model_validate(meeting).model_dump(), "team_name": name}
-        for meeting, name in rows
-    ]}
+    rows = db.execute(query.order_by(m.Meeting.starts_at, m.Meeting.id).offset(offset).limit(limit)).all()
+    return {"total": total, "items": calendar_views(db, rows, account.id)}
 
 
 @router.get("/students/{student_id}/history", response_model=s.StudentHistoryPage, tags=["Students"])
@@ -210,15 +226,10 @@ def student_history(
 ):
     get_or_404(db, m.Student, student_id)
     # Explicit dates make historical/current badges reproducible for the client.
-    today = as_of if as_of is not None else db.scalar(select(func.current_date()))
-    overlap = and_(
-        m.ProjectTeam.team_id == m.TeamMember.team_id,
-        or_(m.TeamMember.left_on.is_(None), m.ProjectTeam.starts_on <= m.TeamMember.left_on),
-        or_(m.ProjectTeam.ends_on.is_(None), m.TeamMember.joined_on <= m.ProjectTeam.ends_on),
-    )
+    day = as_of or today(db)
     query = (select(m.TeamMember, m.Team.name, m.ProjectTeam, m.Project.title)
              .join(m.Team, m.Team.id == m.TeamMember.team_id)
-             .outerjoin(m.ProjectTeam, overlap)
+             .outerjoin(m.ProjectTeam, overlap())
              .outerjoin(m.Project, m.Project.id == m.ProjectTeam.project_id)
              .where(m.TeamMember.student_id == student_id))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
@@ -237,7 +248,7 @@ def student_history(
             "project_id": assignment.project_id if assignment else None,
             "project_title": project_title, "period_name": assignment.period_name if assignment else None,
             "starts_on": starts_on, "ends_on": ends_on,
-            "is_current": starts_on <= today and (ends_on is None or today <= ends_on)
+            "is_current": starts_on <= day and (ends_on is None or day <= ends_on)
             and (assignment is None or assignment.status == "active"),
         })
     return {"total": total, "items": items}
@@ -263,9 +274,7 @@ def statistics(db: Db):
         "project_teams_total": sum(assignments.values()), "project_teams_by_status": assignments,
         "teams_total": count(m.Team), "students_total": count(m.Student),
         "universities_total": count(m.University),
-        "meetings_upcoming": db.scalar(select(func.count()).select_from(m.Meeting).where(
-            m.Meeting.starts_at >= func.now()
-        )),
+        "meetings_upcoming": db.scalar(select(func.count()).select_from(m.Meeting).where(upcoming())),
         "students_by_university": [
             {"university_id": uid, "university_name": name, "students_total": total}
             for uid, name, total in universities

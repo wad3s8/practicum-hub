@@ -1,0 +1,5 @@
+/frontend/
+/.env
+/.env.check
+/runs/
+/node_modules/

@@ -1,0 +1,58 @@
+const run = require("./browser.cjs");
+run(
+  "search",
+  async ({ page, go, login, log, wait, button, field, link, action, assert, snap, label, body }) => {
+    await login("curator");
+    const input = label("Поиск по проектам, командам, студентам");
+    await input.fill("волкова");
+    const suggestions = page.locator("#search-suggestions");
+    await suggestions.locator('a[href="/students/1"]').waitFor({ timeout: 8000 });
+    await suggestions.locator('a[href="/students/5"]').waitFor();
+    assert.match(await suggestions.innerText(), /РИ-101[\s\S]*ЭК-101|ЭК-101[\s\S]*РИ-101/);
+    log("Suggestions", await suggestions.innerText());
+    await input.press("Escape");
+    assert.ok(!(await suggestions.isVisible()));
+    await input.fill("аналитика");
+    await suggestions.locator('a[href="/projects/1"]').click();
+    await wait("Команды по периодам");
+    await input.fill("БелОВ");
+    await input.press("Enter");
+    await button("Показать все →").click();
+    await page.locator("tbody tr").nth(5).waitFor();
+    assert.equal(await page.locator("tbody tr").count(), 6);
+    log("Expanded search", await page.locator("tbody tr").count());
+    await button("Команды").click();
+    await wait("Совпадений нет.");
+    await button("Проекты").click();
+    await button("Студенты").click();
+    await button("Все").click();
+    await input.fill("С");
+    await wait("Введите минимум два символа, чтобы начать поиск.");
+    await input.fill("спектр");
+    await link("Спектр").click();
+    await wait("Текущий состав");
+    await link("Статистика").click();
+    await page.locator("summary").click();
+    await wait(/УрФУ\s*—\s*36/);
+    log("Students by university", (await page.locator("details").innerText()).slice(0, 200));
+    await label("Период").selectOption("Текущий семестр");
+    await page.locator("a[href*='/statistics/2']").click();
+    await wait("Миронов Никита");
+    await wait("Аналитика расходов");
+    log("Curator drill-down", await page.locator("main").innerText());
+    await label("Период").selectOption("Прошлый семестр");
+    await wait("Нет данных за выбранный период.");
+    await label("Период").selectOption("Летняя школа");
+    await wait("Проекты и команды");
+    await snap("curator-history");
+    await go("/statistics/9999");
+    assert.equal(await page.locator("h1").first().innerText(), "Статистика");
+    await go("/teams/8");
+    const future = link(/Следующий семестр.*Планировщик бюджета/);
+    await wait("Неактивна");
+    assert.match(await future.innerText(), /запланирован/iu);
+    assert.doesNotMatch(await future.innerText(), /Активна/u);
+    log("UI-13 Future assignment", await future.innerText());
+    await snap("future-team");
+  },
+);

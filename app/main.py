@@ -4,9 +4,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.auth import router as auth_router
 from app.catalogs import router as catalog_router
+from app.meetings import router as meetings_router
 from app.pages import router as pages_router
 from app.resources import router as resource_router
 from app.security import Db
+from app.work import router as work_router
 
 app = FastAPI(
     title="Practicum Hub API",
@@ -15,6 +17,8 @@ app = FastAPI(
 )
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(resource_router, prefix="/api/v1")
+app.include_router(meetings_router, prefix="/api/v1")
+app.include_router(work_router, prefix="/api/v1")
 app.include_router(pages_router, prefix="/api/v1")
 app.include_router(catalog_router, prefix="/api/v1")
 

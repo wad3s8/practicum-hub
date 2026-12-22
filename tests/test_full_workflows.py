@@ -20,6 +20,10 @@ def test_structured_student_names_and_cross_university_duplicates(client, graph)
     result = client.patch(f"{PREFIX}/students/{student['id']}", headers=headers, json={"middle_name": None})
     assert result.status_code == 200, result.text
     assert result.json()["full_name"] == "Иванов Иван"
+    for fields in ({"first_name": "А" * 195}, {"first_name": None, "last_name": None}):
+        response = client.patch(f"{PREFIX}/students/{student['id']}", headers=headers, json=fields)
+        assert response.status_code == 422, response.text
+        assert client.get(f"{PREFIX}/students/{student['id']}", headers=headers).json() == result.json()
     other = create(client, headers, "universities", {"name": "Another"})
     second = create(client, headers, "students", {
         "full_name": "Иванов Иван", "university_id": other["id"], "study_group": "B",
@@ -42,6 +46,43 @@ def test_structured_student_names_and_cross_university_duplicates(client, graph)
     assert invalid.status_code == 422
 
 
+def test_team_members_require_a_role_from_the_lookup(client, graph):
+    headers = graph["headers"]
+    roles = client.get(f"{PREFIX}/lookups/team-roles", headers=headers).json()
+    assert roles == [
+        "Тимлид", "Аналитик", "Дизайнер", "Backend-разработчик", "Frontend-разработчик", "Тестировщик",
+    ]
+    teams = f"{PREFIX}/teams"
+    team = f"{teams}/{graph['team']['id']}"
+    member = f"{team}/members/{graph['member']['id']}"
+    new = {"student_id": graph["student"]["id"], "joined_on": "2025-01-01", "left_on": "2025-02-01"}
+    for fields in ({}, {"role": "member"}, {"role": "Участник"}, {"role": ""}, {"role": None}):
+        body = {**new, **fields}
+        assert client.post(teams, headers=headers, json={"name": "Invalid", "members": [body]}).status_code == 422
+        assert client.post(team + "/members", headers=headers, json=body).status_code == 422
+        assert client.patch(team, headers=headers, json={"new_members": [body]}).status_code == 422
+        if fields:
+            assert client.patch(member, headers=headers, json=fields).status_code == 422
+            change = {"id": graph["member"]["id"], **fields}
+            assert client.patch(team, headers=headers, json={"member_updates": [change]}).status_code == 422
+    for role in roles:
+        response = client.patch(member, headers=headers, json={"role": role})
+        assert response.status_code == 200 and response.json()["role"] == role
+
+
+def test_legacy_role_allows_date_changes_and_explicit_replacement(client, graph):
+    headers = graph["headers"]
+    member_id = graph["member"]["id"]
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE team_member SET role = 'member' WHERE id = :id"), {"id": member_id})
+    team = f"{PREFIX}/teams/{graph['team']['id']}"
+    assert client.get(team + "/form", headers=headers).json()["members"][0]["role"] == "member"
+    change = {"id": member_id, "left_on": "2026-12-31"}
+    assert client.patch(team, headers=headers, json={"member_updates": [change]}).status_code == 200
+    result = client.patch(f"{team}/members/{member_id}", headers=headers, json={"role": "Дизайнер"})
+    assert result.json()["role"] == "Дизайнер" and result.json()["left_on"] == "2026-12-31"
+
+
 def test_team_form_atomic_create_edit_and_rollback(client, graph):
     headers = graph["headers"]
     team = create(client, headers, "teams", {
@@ -54,8 +95,8 @@ def test_team_form_atomic_create_edit_and_rollback(client, graph):
     member = form["members"][0]
     # A failure late in the request must roll back both name and membership changes.
     response = client.patch(path, headers=headers, json={
-        "name": "Must rollback", "member_updates": [{"id": member["id"], "role": "Changed"}],
-        "new_members": [{"student_id": graph["student"]["id"], "joined_on": "2026-10-01"}],
+        "name": "Must rollback", "member_updates": [{"id": member["id"], "role": "Тимлид"}],
+        "new_members": [{"student_id": graph["student"]["id"], "joined_on": "2026-10-01", "role": "Аналитик"}],
     })
     assert response.status_code == 409, response.text
     assert client.get(path + "/form", headers=headers).json() == form
@@ -69,11 +110,11 @@ def test_team_form_atomic_create_edit_and_rollback(client, graph):
     assert len(client.get(path + "/members", headers=headers).json()) == 2
     assert client.get(path + "/form", headers=headers).json()["members"][0]["role"] == "Тимлид"
     assert client.patch(path, headers=headers, json={
-        "name": "Wrong team", "member_updates": [{"id": graph["member"]["id"], "role": "Wrong"}],
+        "name": "Wrong team", "member_updates": [{"id": graph["member"]["id"], "role": "Аналитик"}],
     }).status_code == 404
     before = len(client.get(f"{PREFIX}/teams", headers=headers).json())
     assert client.post(f"{PREFIX}/teams", headers=headers, json={
-        "name": "Invalid", "members": [{"student_id": 999, "joined_on": "2026-01-01"}],
+        "name": "Invalid", "members": [{"student_id": 999, "joined_on": "2026-01-01", "role": "Тимлид"}],
     }).status_code == 404
     assert len(client.get(f"{PREFIX}/teams", headers=headers).json()) == before
     assert client.patch(path, headers=headers, json={"name": None}).status_code == 422

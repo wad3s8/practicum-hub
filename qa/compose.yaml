@@ -1,0 +1,17 @@
+# Use together with ../compose.yaml. Paths are relative to the backend root.
+name: practicum-qa
+services:
+  api:
+    image: practicum-qa-api:local
+    environment:
+      KTALK_API_KEY: ""
+      KTALK_SPACE: ""
+  migrate:
+    image: practicum-qa-api:local
+  client:
+    build: ./qa/frontend
+    ports:
+      - "127.0.0.1:${CLIENT_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy

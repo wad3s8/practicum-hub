@@ -105,7 +105,7 @@ def test_history_preserves_membership_without_project(client, graph):
     headers = graph["headers"]
     other = create(client, headers, "teams", {"name": "No project"})
     create(client, headers, f"teams/{other['id']}/members", {
-        "student_id": graph["student"]["id"], "joined_on": "2027-01-01",
+        "student_id": graph["student"]["id"], "joined_on": "2027-01-01", "role": "Дизайнер",
     })
     result = client.get(f"{PREFIX}/students/{graph['student']['id']}/history", headers=headers,
                         params={"as_of": "2026-11-23"}).json()
