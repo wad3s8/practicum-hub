@@ -1,22 +1,23 @@
 const run = require("./browser.cjs");
 
 run("protocol", async (ui) => {
-  const { page, go, login, log, wait, button, field, link, action, assert, snap, label, read } = ui;
+  const { page, go, login, log, wait, button, field, action, assert, snap, label, read } = ui;
   const task = "Проверить выгрузку";
   const path = "/meetings/1";
   const team = "/teams/1";
   const change = (name) => action("PATCH", path, () => button(name).click());
   const checkNext = async (id) => {
     await go(team);
-    const href = await link("Открыть →").getAttribute("href");
-    assert.equal(href, "/meetings/" + id);
-    assert.equal((await read(team + "/meetings/next")).id, id);
+    const next = await read(team + "/meetings/next");
+    assert.equal(next.id, id);
+    await button("Открыть →").click();
+    assert.equal(await page.locator("#meeting-title").innerText(), next.title);
   };
 
   await login("curator");
   await checkNext(1);
-  await link("Открыть →").click();
-  assert.equal((await change("Отменить")).status, "canceled");
+  await button("Отменить").click();
+  assert.equal((await change("Отменить эту встречу")).status, "canceled");
   await wait("Отменена");
   await snap("canceled");
   await checkNext(6);
@@ -26,37 +27,46 @@ run("protocol", async (ui) => {
   await other.wait("Отменена");
   await other.go(team + "?assignment=1&tab=meetings");
   await other.button("Отменённые").click();
-  await other.page.locator('tbody a[href="/meetings/1"]').waitFor();
+  await other.page.locator('td[data-label="Дата"] button').click();
+  await other.button("Восстановить").waitFor();
   await go(path);
   assert.equal((await change("Восстановить")).status, "scheduled");
   await checkNext(1);
-  await link("Открыть →").click();
+  assert.equal(await label("Новая задача").count(), 0);
   await button("Изменить").click();
   assert.equal(await field("start").inputValue(), "10:00");
   await field("end").fill("11:15");
-  const edit = await change("Сохранить и закрыть");
+  const edit = await change("Сохранить");
   assert.equal(Date.parse(edit.ends_at) - Date.parse(edit.starts_at), 75 * 60000);
-  await page.locator("#meeting-editor-title").waitFor({ state: "detached" });
+  await page.locator("#meeting-details").waitFor({ state: "detached" });
   assert.equal((await change("Начать встречу")).status, "inProgress");
   await wait("Встреча началась");
-  await label("Описание").fill("Обсудили спринт");
-  await label("Место проведения").fill("Аудитория 101");
-  await ui.protocol.fill("Тестовый протокол");
-
   const twin = "Волкова Анна Игоревна";
-  const first = page.locator('select[aria-description*="РИ-101"][aria-description$="#1"]');
-  const fifth = page.locator('select[aria-description*="ЭК-101"][aria-description$="#5"]');
+  const first = page.locator('input[aria-description*="РИ-101"][aria-description$="#1"]');
+  const fifth = page.locator('input[aria-description*="ЭК-101"][aria-description$="#5"]');
   assert.equal(await label("Посещение — " + twin).count(), 2);
-  await first.selectOption("true");
-  assert.equal(await fifth.inputValue(), "");
-  await fifth.selectOption("false");
-  assert.equal(await first.inputValue(), "true");
-  await fifth.selectOption("");
-  assert.equal(await fifth.inputValue(), "");
-  await fifth.selectOption("false");
-  assert.equal(await first.inputValue(), "true");
+  await first.check();
+  assert.ok(await fifth.evaluate((el) => el.indeterminate));
+  await fifth.check();
+  await fifth.uncheck();
+  assert.ok(await first.isChecked());
+  await fifth.click();
+  assert.ok(await fifth.evaluate((el) => el.indeterminate));
+  await fifth.check();
+  await fifth.uncheck();
   await fifth.scrollIntoViewIfNeeded();
   await snap("attendance");
+  const attendance = (await change("Сохранить черновик")).attendance;
+  await button("Изменить").click();
+  assert.ok(await first.isDisabled());
+  assert.ok(await fifth.isDisabled());
+  await field("team").selectOption("3");
+  await wait(/уже есть отметки/iu);
+  assert.ok(await button("Сохранить").isDisabled());
+  await field("team").selectOption("1");
+  await field("description").fill("Обсудили спринт");
+  await label("Место проведения").fill("Аудитория 101");
+  await ui.protocol.fill("Тестовый протокол");
   const owner = label("Исполнитель");
   for (const [id, group, university] of [[1, "РИ-101", "УрФУ"], [5, "ЭК-101", "УрГЭУ"]]) {
     const title = await owner.locator('option[value="student:' + id + '"]').textContent();
@@ -65,6 +75,9 @@ run("protocol", async (ui) => {
   await label("Новая задача").fill(task);
   await owner.selectOption("student:3");
   await button("Добавить").click();
+  const edited = await change("Сохранить");
+  assert.deepEqual(edited.attendance, attendance);
+  assert.equal(edited.status, "inProgress");
   const saved = await change("Сохранить и закрыть");
   assert.equal(saved.status, "completed");
   assert.equal(saved.project_team_id, 1);
@@ -76,7 +89,7 @@ run("protocol", async (ui) => {
   const item = saved.tasks[0];
   assert.deepEqual([item.meeting_id, item.student_id, item.owner_name, item.role, item.done],
     [1, 3, "Смирнова Мария", "Дизайнер", false]);
-  await wait("Календарь встреч");
+  await page.locator("dialog[open]").waitFor({ state: "hidden" });
   await checkNext(6);
   const fresh = await ui.session("curator");
   for (const reader of [fresh, other]) {
@@ -88,8 +101,8 @@ run("protocol", async (ui) => {
     assert.match(await drawer.innerText(), /Аудитория 101/);
     assert.match(await drawer.innerText(), /Обсудили спринт/);
     const students = drawer.locator("li").filter({ hasText: twin });
-    assert.equal(await students.filter({ hasText: "РИ-101" }).locator("span").innerText(), "присутствовал");
-    assert.equal(await students.filter({ hasText: "ЭК-101" }).locator("span").innerText(), "отсутствовал");
+    assert.equal(await students.filter({ hasText: "РИ-101" }).locator("label").innerText(), "присутствовал");
+    assert.equal(await students.filter({ hasText: "ЭК-101" }).locator("label").innerText(), "отсутствовал");
     const shared = await reader.read(path);
     assert.equal(shared.minutes, "Тестовый протокол");
     assert.equal(shared.status, "completed");
@@ -106,13 +119,14 @@ run("protocol", async (ui) => {
   // Contrast an entirely unmarked record with one confirmed and one explicitly absent curator.
   await go("/meetings/3");
   await action("PATCH", "/meetings/3", () => button("Начать встречу").click());
-  await label("Посещение — Миронов Никита").selectOption("true");
-  await label("Посещение — Орлова Елена").selectOption("false");
+  await label("Посещение — Миронов Никита").check();
+  await label("Посещение — Орлова Елена").check();
+  await label("Посещение — Орлова Елена").uncheck();
   await action("PATCH", "/meetings/3", () => button("Сохранить и закрыть").click());
   await wait("Календарь встреч");
   await go(team + "?assignment=1&tab=meetings");
   await button("Проведённые").click();
-  const row = (id) => page.locator("tbody tr").filter({ has: page.locator('a[href="/meetings/' + id + '"]') });
+  const row = (id) => page.locator("tbody tr").filter({hasText: id === 1 ? "10:00" : "14:30"});
   const present = 'td[data-label="Присутствовавшие кураторы"]';
   const empty = 'td[data-label="Без отметки"]';
   assert.equal(await row(1).locator(present).innerText(), "—");
@@ -125,14 +139,20 @@ run("protocol", async (ui) => {
   log("UI-02 Only confirmed curators present", await page.locator("tbody").innerText());
 
   await go("/meetings/6");
-  const previous = page.locator("dialog section").filter({ hasText: "Задачи с предыдущих встреч" });
-  assert.match(await previous.innerText(), /Проверить выгрузку[\s\S]*Смирнова Мария[\s\S]*Дизайнер/);
+  const previous = page.locator("dialog section").filter({ hasText: "Задачи с предыдущей встречи" });
+  assert.match(await previous.innerText(), /Проверить выгрузку[\s\S]*Смирнова М\.[\s\S]*Дизайнер/);
   assert.deepEqual((await read("/meetings/6")).previous_tasks, [item]);
   await snap("next-tasks");
+  await button("Изменить").click();
+  await label(task).check();
+  await button("Отмена").click();
+  assert.deepEqual((await read("/meetings/6")).previous_tasks, [item]);
   await other.go(team + "?assignment=1&tab=meetings");
   await other.link("Задачи").click();
   await other.button("Открытые").click();
-  assert.equal(await other.link(task).getAttribute("href"), path);
+  await other.button(task).click();
+  await other.wait("Планирование спринта");
+  await other.button("Закрыть").click();
   assert.equal(await other.page.locator('td[data-label="Роль"]').innerText(), "Дизайнер");
   await other.snap("task-list");
   assert.equal(await other.label(task).isChecked(), false);
@@ -140,12 +160,12 @@ run("protocol", async (ui) => {
   const done = await other.action("PATCH", "/meeting-tasks/" + item.id, () => other.label(task).click());
   assert.deepEqual(done, { ...item, done: true });
   await other.wait("Задач нет");
-  assert.equal(await other.link(task).count(), 0);
+  assert.equal(await other.button(task).count(), 0);
   await other.snap("tasks-open-after");
   for (const [filter, name] of [["Выполненные", "done"], ["Все", "all"]]) {
     await other.button(filter).click();
     await other.wait("Выполнена");
-    assert.equal(await other.link(task).getAttribute("href"), path);
+    assert.equal(await other.button(task).getAttribute("aria-haspopup"), "dialog");
     assert.equal(await other.label(task).isChecked(), true);
     await other.snap("tasks-" + name);
   }

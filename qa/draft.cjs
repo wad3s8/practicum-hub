@@ -45,8 +45,9 @@ run("draft", async ({ page, go, login, log, wait, button, action, assert, snap, 
 
   // Two real editors. A stale PATCH must not overwrite the other employee's saved draft.
   await protocol.fill("Текст из устаревшей вкладки");
+  await second.button("Изменить").click();
   await second.label("Место проведения").fill("Новая аудитория");
-  const newer = await second.action("PATCH", path, () => second.button("Сохранить черновик").click());
+  const newer = await second.action("PATCH", path, () => second.button("Сохранить").click());
   assert.ok(newer.version > saved.version);
   await action("PATCH", path, () => button("Сохранить черновик").click(), 409);
   await alert(/изменена|обновите/iu);

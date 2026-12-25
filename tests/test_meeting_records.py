@@ -10,6 +10,77 @@ START = "2026-08-31T19:00:00Z"  # September 1, 00:00 in Yekaterinburg
 END = "2026-12-31T18:59:59Z"
 
 
+def test_preview_and_move_meeting_preserves_marks_and_tasks(client, graph):
+    h = graph["headers"]
+    meeting = create(client, h, "teams/1/meetings", {
+        "starts_at": START, "title": "Семинар",
+        "attendance": [{"student_id": 1, "present": False}],
+        "tasks": [{"title": "Демо", "student_id": 1}],
+    })
+    path = f"{PREFIX}/meetings/{meeting['id']}"
+    team = create(client, h, "teams", {"name": "Beta"})
+    roster = f"{PREFIX}/teams/{team['id']}/meeting-preview"
+    assert client.get(roster, headers=h, params={"starts_at": START}).json() == {
+        "students": [], "curators": [], "previous_tasks": [],
+    }
+    patch = {"team_id": team["id"], "version": meeting["version"], "title": "Разбор"}
+    assert client.patch(path, headers=h, json=patch).status_code == 422
+    assert client.get(path, headers=h).json() == meeting
+
+    create(client, h, f"teams/{team['id']}/members", {
+        "student_id": 1, "joined_on": "2026-09-01", "role": "Дизайнер",
+    })
+    assignment = create(client, h, "project-teams", {
+        "team_id": team["id"], "project_id": 1, "period_name": "Осень", "starts_on": "2026-09-01",
+    })
+    create(client, h, f"project-teams/{assignment['id']}/curators", {
+        "account_id": graph["account"]["id"], "joined_on": "2026-09-01",
+    })
+    wrong = {"project_team_id": meeting["project_team_id"]}
+    assert client.get(roster, headers=h, params={"starts_at": START, **wrong}).status_code == 422
+    assert client.patch(path, headers=h, json={**patch, **wrong}).status_code == 422
+    preview = client.get(roster, headers=h, params={"starts_at": START}).json()
+    assert preview["curators"][0]["account_id"] == graph["account"]["id"]
+    assert preview["students"][0]["role"] == "Дизайнер"
+    assert client.get(path, headers=h).json() == meeting
+    saved = client.patch(path, headers=h, json=patch).json()
+    assert saved["team_id"] == team["id"] and saved["project_team_id"] == assignment["id"]
+    assert saved["attendance"] == meeting["attendance"]
+    assert saved["tasks"] == [{**meeting["tasks"][0], "role": "Дизайнер"}]
+    assert preview == {key: saved[key] for key in ("students", "curators", "previous_tasks")}
+    assert client.patch(path, headers=h, json=patch).status_code == 409
+
+
+def test_complete_previous_tasks_with_meeting_edits_atomically(client, graph):
+    h = graph["headers"]
+    source = create(client, h, "teams/1/meetings", {
+        "title": "Первая", "starts_at": START, "tasks": [{"title": "А"}, {"title": "Б"}],
+    })
+    current = create(client, h, "teams/1/meetings", {
+        "title": "Вторая", "starts_at": END, "tasks": [{"title": "В"}],
+    })
+    path = f"{PREFIX}/meetings/{current['id']}"
+    source_path = f"{PREFIX}/meetings/{source['id']}"
+    preview = client.get(f"{PREFIX}/teams/1/meeting-preview", headers=h, params={
+        "starts_at": END, "meeting_id": current["id"],
+    }).json()
+    assert preview["previous_tasks"] == source["tasks"]
+    ids = [task["id"] for task in source["tasks"]]
+    patch = {"title": "Новое название", "completed_previous_task_ids": ids}
+    invalid = {**patch, "completed_previous_task_ids": ids + [current["tasks"][0]["id"]]}
+    assert client.patch(path, headers=h, json=invalid).status_code == 409
+    assert client.patch(path, headers=h, json={**patch, "tasks": [
+        {"title": "Нет такого исполнителя", "student_id": 999},
+    ]}).status_code == 422
+    assert client.get(path, headers=h).json() == current
+    assert client.get(source_path, headers=h).json() == source
+    saved = client.patch(path, headers=h, json=patch).json()
+    assert saved["title"] == patch["title"] and saved["previous_tasks"] == []
+    updated = client.get(source_path, headers=h).json()
+    assert updated["version"] == source["version"] + 1
+    assert all(task["done"] for task in updated["tasks"])
+
+
 def test_meeting_identity_shared_records_and_rollover(client, graph, admin):
     h = graph["headers"]
     aid = graph["account"]["id"]

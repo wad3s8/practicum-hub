@@ -1,7 +1,7 @@
 # Export by default. start.ps1 uses the same revision and patch check for a clean install.
 param([switch]$PrepareCheckout)
 $ErrorActionPreference = 'Stop'
-$revision = '0121ccef5397f975d1e6924035d5268d478f7f4f'
+$revision = '833afb6472749a69c6687da55ff22f8039776d6c'
 $frontend = Join-Path $PSScriptRoot 'frontend'
 $patch = Join-Path $PSScriptRoot 'frontend.patch'
 
@@ -59,7 +59,8 @@ try {
         # Git writes the bytes directly, including Unicode and binary changes, even on PS 5.
         $options = @('--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-color',
                      '--src-prefix=a/', '--dst-prefix=b/', "--output=$candidate")
-        Invoke-FrontendGit -C $copy diff --cached @options $revision
+        # Keep blank context lines empty when the patch itself is tracked by Git.
+        Invoke-FrontendGit -C $copy -c diff.suppressBlankEmpty=true diff --cached @options $revision
         if (-not (Get-Item -LiteralPath $candidate).Length) { throw 'No frontend changes to export.' }
     }
 

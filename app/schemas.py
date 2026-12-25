@@ -270,6 +270,7 @@ class CalendarMeetingCreate(MeetingCreate):
 
 
 class MeetingUpdate(Schema):
+    team_id: BodyId | None = None
     title: Name | None = None
     starts_at: AwareDatetime | None = None
     description: LongText | None = None
@@ -280,6 +281,7 @@ class MeetingUpdate(Schema):
     minutes: LongText | None = None
     attendance: list[Attendance] | None = None
     tasks: list[TaskWrite] | None = None
+    completed_previous_task_ids: list[BodyId] = Field(default_factory=list)
     version: BodyId | None = None
 
     @model_validator(mode="after")
@@ -290,18 +292,21 @@ class MeetingUpdate(Schema):
         return self
 
 
-class MeetingRead(MeetingFields):
+class MeetingPreview(Schema):
+    students: list[MeetingStudent]
+    curators: list[MeetingCurator]
+    previous_tasks: list[TaskRead]
+
+
+class MeetingRead(MeetingFields, MeetingPreview):
     ktalk_url: str | None
     id: int
     team_id: int
     version: int
     project_title: str | None
     mine: bool
-    students: list[MeetingStudent]
-    curators: list[MeetingCurator]
     attendance: list[Attendance]
     tasks: list[TaskRead]
-    previous_tasks: list[TaskRead]
 
 
 class ArtifactCreate(Schema):

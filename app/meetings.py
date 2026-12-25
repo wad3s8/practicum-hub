@@ -3,7 +3,8 @@
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import and_, delete, func, or_, select
+from pydantic import AwareDatetime
+from sqlalchemy import and_, delete, func, literal, or_, select
 from sqlalchemy.orm import aliased
 
 from app import models as m
@@ -37,16 +38,23 @@ def team_schedule(team_id):
 
 
 def participants(db, ids):
+    meetings = select(
+        m.Meeting.id, m.Meeting.team_id, m.Meeting.project_team_id, m.Meeting.starts_at,
+    ).where(m.Meeting.id.in_(ids))
+    return meeting_rosters(db, meetings.subquery())
+
+
+def meeting_rosters(db, meetings):
     """Fetch a whole page of dated rosters. Deduplicate legacy overlaps by student ID."""
     students, curators = defaultdict(dict), defaultdict(dict)
-    day = local_date(m.Meeting.starts_at)
+    day = local_date(meetings.c.starts_at)
     rows = db.execute(
-        select(m.Meeting.id, m.Student.id, m.Student.full_name, m.Student.study_group,
+        select(meetings.c.id, m.Student.id, m.Student.full_name, m.Student.study_group,
                m.University.name, m.TeamMember.role)
-        .select_from(m.Meeting)
-        .join(m.TeamMember, m.TeamMember.team_id == m.Meeting.team_id)
+        .select_from(meetings)
+        .join(m.TeamMember, m.TeamMember.team_id == meetings.c.team_id)
         .join(m.Student).join(m.University)
-        .where(m.Meeting.id.in_(ids), on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day))
+        .where(on_date(m.TeamMember.joined_on, m.TeamMember.left_on, day))
         .order_by(m.TeamMember.joined_on, m.TeamMember.id)
     )
     for mid, sid, name, group, university, role in rows:
@@ -55,11 +63,11 @@ def participants(db, ids):
         )
     c = assignment_curators()
     rows = db.execute(
-        select(m.Meeting.id, m.Account.id, m.Account.full_name)
-        .select_from(m.Meeting)
-        .join(c, c.c.project_team_id == m.Meeting.project_team_id)
+        select(meetings.c.id, m.Account.id, m.Account.full_name)
+        .select_from(meetings)
+        .join(c, c.c.project_team_id == meetings.c.project_team_id)
         .join(m.Account, m.Account.id == c.c.account_id)
-        .where(m.Meeting.id.in_(ids), curator_on_date(c, day))
+        .where(curator_on_date(c, day))
         .order_by(m.Account.id)
     )
     for mid, aid, name in rows:
@@ -82,21 +90,25 @@ def task_read(task, name):
                       role=task.role, owner_name=name)
 
 
-def meeting_tasks(db, ids):
-    current, previous = defaultdict(list), defaultdict(list)
-    target = aliased(m.Meeting)
+def previous_task_filter(target):
     # Use the original task ID for rollovers. Null assignments only match null assignments.
-    earlier = and_(
+    return and_(
         m.Meeting.team_id == target.team_id,
         m.Meeting.project_team_id.is_not_distinct_from(target.project_team_id),
         m.Meeting.starts_at < target.starts_at,
+        m.Meeting.id != target.id,
         m.Meeting.status != "canceled",
         ~m.MeetingTask.done,
     )
+
+
+def meeting_tasks(db, ids):
+    current, previous = defaultdict(list), defaultdict(list)
+    target = aliased(m.Meeting)
     rows = db.execute(
         task_query().add_columns(target.id)
         .join(m.Meeting, m.Meeting.id == m.MeetingTask.meeting_id)
-        .join(target, or_(target.id == m.MeetingTask.meeting_id, earlier))
+        .join(target, or_(target.id == m.MeetingTask.meeting_id, previous_task_filter(target)))
         .where(target.id.in_(ids))
         .order_by(m.Meeting.starts_at, m.Meeting.id, m.MeetingTask.position, m.MeetingTask.id)
     )
@@ -250,6 +262,34 @@ def team_meetings(team_id: int, db: Db, account: CurrentAccount, offset: Offset 
     return meeting_views(db, items, account.id)
 
 
+@router.get("/teams/{team_id}/meeting-preview", response_model=s.MeetingPreview)
+def preview_meeting(
+    team_id: int, starts_at: AwareDatetime, db: Db, project_team_id: s.PositiveId | None = None,
+    meeting_id: s.PositiveId | None = None,
+):
+    """Preview a move using the same membership dates and curator history as the saved meeting."""
+    get_or_404(db, m.Team, team_id)
+    assignment = resolve_assignment(db, team_id, starts_at, project_team_id, explicit=True)
+    proposed = select(
+        literal(0).label("id"), literal(team_id).label("team_id"),
+        literal(assignment, type_=m.ProjectTeam.id.type).label("project_team_id"),
+        literal(starts_at, type_=m.Meeting.starts_at.type).label("starts_at"),
+    )
+    students, curators = meeting_rosters(db, proposed.subquery())
+    target = m.Meeting(
+        id=meeting_id or 0, team_id=team_id, project_team_id=assignment, starts_at=starts_at,
+    )
+    previous = db.execute(
+        task_query().join(m.Meeting, m.Meeting.id == m.MeetingTask.meeting_id)
+        .where(previous_task_filter(target))
+        .order_by(m.Meeting.starts_at, m.Meeting.id, m.MeetingTask.position, m.MeetingTask.id)
+    )
+    return s.MeetingPreview(
+        students=list(students[0].values()), curators=list(curators[0].values()),
+        previous_tasks=[task_read(task, name) for task, name in previous],
+    )
+
+
 @router.get("/teams/{team_id}/meetings/next", response_model=s.MeetingRead | None)
 def next_meeting(team_id: int, db: Db, account: CurrentAccount):
     get_or_404(db, m.Team, team_id)
@@ -263,20 +303,49 @@ def meeting(meeting_id: int, db: Db, account: CurrentAccount):
 
 @router.patch("/meetings/{meeting_id}", response_model=s.MeetingRead)
 def edit_meeting(meeting_id: int, payload: s.MeetingUpdate, db: Db, account: CurrentAccount):
-    item = get_or_404(db, m.Meeting, meeting_id, lock=True)
+    completed = set(payload.completed_previous_task_ids)
+    if completed:
+        # Lock all involved meetings in the same order before locking teams or editing tasks.
+        sources = select(m.MeetingTask.meeting_id).where(m.MeetingTask.id.in_(completed))
+        locked = {row.id: row for row in db.scalars(
+            select(m.Meeting).where(or_(m.Meeting.id == meeting_id, m.Meeting.id.in_(sources)))
+            .order_by(m.Meeting.id).with_for_update()
+        )}
+        item = locked.get(meeting_id)
+        if item is None:
+            raise HTTPException(404, "Meeting not found")
+    else:
+        item = get_or_404(db, m.Meeting, meeting_id, lock=True)
     if payload.version is not None and payload.version != item.version:
         raise HTTPException(409, "Встреча уже изменена. Обновите данные перед сохранением.")
-    get_or_404(db, m.Team, item.team_id, lock=True)
+    team_id = payload.team_id or item.team_id
+    for tid in sorted({item.team_id, team_id}):
+        get_or_404(db, m.Team, tid, lock=True)
     fields = payload.model_dump(exclude_unset=True, include=set(s.MeetingFields.model_fields))
     values = merged_values(item, fields, s.MeetingFields)
-    if "starts_at" in fields or "project_team_id" in fields:
+    if team_id != item.team_id or "starts_at" in fields or "project_team_id" in fields:
         values.project_team_id = resolve_assignment(
-            db, item.team_id, values.starts_at, values.project_team_id,
+            db, team_id, values.starts_at, values.project_team_id,
             explicit="project_team_id" in fields,
         )
-    moved = values.starts_at != item.starts_at or values.project_team_id != item.project_team_id
+    moved = (
+        team_id != item.team_id or values.starts_at != item.starts_at
+        or values.project_team_id != item.project_team_id
+    )
+    item.team_id = team_id
     apply_values(item, values)
     item.version += 1
+    if completed:
+        tasks = list(db.scalars(
+            select(m.MeetingTask).join(m.Meeting)
+            .where(m.MeetingTask.id.in_(completed), previous_task_filter(item))
+        ))
+        if len(tasks) != len(completed):
+            raise HTTPException(409, "Список задач прошлых встреч изменился. Обновите данные.")
+        for task in tasks:
+            task.done = True
+        for source_id in {task.meeting_id for task in tasks}:
+            locked[source_id].version += 1
     return save_record(db, item, payload, account.id, moved=moved)
 
 
